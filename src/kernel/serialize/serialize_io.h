@@ -1,78 +1,74 @@
 ﻿#pragma once
+#include "serialize_data_def.h"
 #include <cstdint>
 #include <cstring>
 #include <istream>
 #include <ostream>
 #include <span>
-#include "serialize_data_def.h"
 
 namespace rule_serialize
 {
-	inline std::uint32_t crc32_update(std::uint32_t crc, std::uint8_t byte_v)
+	inline std::uint32_t crc32_update(std::uint32_t crc_v, std::uint8_t byte_v) noexcept
 	{
-		crc ^= static_cast<std::uint32_t>(byte_v);
-		crc = (crc >> 8) ^ (0xEDB88320u & (0u - (crc & 1u)));
-		return crc;
-	}
+		crc_v ^= static_cast<std::uint32_t>(byte_v);
 
-	inline std::uint32_t crc32_finish(std::uint32_t crc)
+		for (unsigned bit = 0; bit < 8; ++bit)
+			crc_v = (crc_v >> 1) ^ (0xEDB88320u & (0u - (crc_v & 1u)));
+
+		return crc_v;
+	}
+	inline std::uint32_t crc32_finish(std::uint32_t crc_v) noexcept
 	{
-		return ~crc;
+		return ~crc_v;
 	}
 
 	inline void write_u32_raw(std::ostream& out_v, std::uint32_t value_v)
 	{
 		char bytes_v[4] =
-		{
-			static_cast<char>((value_v >> 24) & 0xff),
-			static_cast<char>((value_v >> 16) & 0xff),
-			static_cast<char>((value_v >> 8) & 0xff),
-			static_cast<char>(value_v & 0xff),
+		    {
+		        static_cast<char>((value_v >> 24) & 0xff),
+		        static_cast<char>((value_v >> 16) & 0xff),
+		        static_cast<char>((value_v >> 8) & 0xff),
+		        static_cast<char>(value_v & 0xff),
 		};
 
 		out_v.write(bytes_v, 4);
-	}
 
+		return;
+	}
 	inline void write_u64_raw(std::ostream& out_v, std::uint64_t value_v)
 	{
-		char bytes_v[8];
+		char bytes_v[8] = {};
 
-		for (std::size_t i = 0; i < 8; i++)
-		{
-			bytes_v[i] = static_cast<char>((value_v >> ((7 - i) * 8)) & 0xff);
-		}
+		for (std::size_t byte_index = 0; byte_index < 8; byte_index++)
+			bytes_v[byte_index] = static_cast<char>((value_v >> ((7 - byte_index) * 8)) & 0xff);
 
 		out_v.write(bytes_v, 8);
-	}
 
+		return;
+	}
 	inline bool read_u32_raw(std::istream& in_v, std::uint32_t& value_save)
 	{
-		unsigned char bytes_v[4];
+		unsigned char bytes_v[4] = {};
 
 		if (!in_v.read(reinterpret_cast<char*>(bytes_v), 4))
 			return false;
 
-		value_save = (static_cast<std::uint32_t>(bytes_v[0]) << 24) |
-			(static_cast<std::uint32_t>(bytes_v[1]) << 16) |
-			(static_cast<std::uint32_t>(bytes_v[2]) << 8) |
-			static_cast<std::uint32_t>(bytes_v[3]);
+		value_save = (static_cast<std::uint32_t>(bytes_v[0]) << 24) | (static_cast<std::uint32_t>(bytes_v[1]) << 16) | (static_cast<std::uint32_t>(bytes_v[2]) << 8) | static_cast<std::uint32_t>(bytes_v[3]);
 
 		return true;
 	}
-
 	inline bool read_u64_raw(std::istream& in_v, std::uint64_t& value_save)
 	{
-		unsigned char bytes_v[8];
+		unsigned char bytes_v[8] = {};
 
 		if (!in_v.read(reinterpret_cast<char*>(bytes_v), 8))
 			return false;
 
 		value_save = 0;
 
-		for (std::size_t i = 0; i < 8; i++)
-		{
-			value_save = (value_save << 8) | static_cast<std::uint64_t>(bytes_v[i]);
-		}
+		for (std::size_t byte_index = 0; byte_index < 8; byte_index++)
+			value_save = (value_save << 8) | static_cast<std::uint64_t>(bytes_v[byte_index]);
 
 		return true;
 	}
@@ -83,11 +79,13 @@ namespace rule_serialize
 		std::ostream& out;
 		std::uint32_t crc = 0xFFFFFFFFu;
 		std::uint64_t count = 0;
+
 	public:
 		explicit stream_writer(std::ostream& out_v) noexcept :
-			out(out_v)
+		    out(out_v)
 		{
 		}
+
 	public:
 		std::uint64_t get_count() const noexcept
 		{
@@ -101,27 +99,35 @@ namespace rule_serialize
 		{
 			return this->out.good();
 		}
+
 	public:
 		void put_u8(std::uint8_t value_v)
 		{
 			const char byte_v = static_cast<char>(value_v);
+
 			this->crc = crc32_update(this->crc, value_v);
 			this->count++;
 			this->out.write(&byte_v, 1);
+
+			return;
 		}
 		void put_u32(std::uint32_t value_v)
 		{
-			for (std::size_t i = 0; i < 4; i++)
-				this->put_u8(static_cast<std::uint8_t>(value_v >> ((3 - i) * 8)));
+			for (std::size_t byte_index = 0; byte_index < 4; byte_index++)
+				this->put_u8(static_cast<std::uint8_t>(value_v >> ((3 - byte_index) * 8)));
+
+			return;
 		}
 		void put_u64(std::uint64_t value_v)
 		{
-			for (std::size_t i = 0; i < 8; i++)
-				this->put_u8(static_cast<std::uint8_t>(value_v >> ((7 - i) * 8)));
+			for (std::size_t byte_index = 0; byte_index < 8; byte_index++)
+				this->put_u8(static_cast<std::uint8_t>(value_v >> ((7 - byte_index) * 8)));
+
+			return;
 		}
-		void put_bytes(std::span<const byte_t> bytes_v)
+		void put_bytes(std::span<const std::byte> bytes_v)
 		{
-			for (const byte_t byte_v : bytes_v)
+			for (const std::byte byte_v : bytes_v)
 				this->put_u8(static_cast<std::uint8_t>(byte_v));
 
 			return;
@@ -134,11 +140,13 @@ namespace rule_serialize
 		std::istream& in;
 		std::uint32_t crc = 0xFFFFFFFFu;
 		std::uint64_t count = 0;
+
 	public:
 		explicit stream_reader(std::istream& in_v) noexcept :
-			in(in_v)
+		    in(in_v)
 		{
 		}
+
 	public:
 		std::uint64_t get_count() const noexcept
 		{
@@ -152,6 +160,7 @@ namespace rule_serialize
 		{
 			return this->in.good();
 		}
+
 	public:
 		bool get_u8(std::uint8_t& value_save)
 		{
@@ -163,13 +172,14 @@ namespace rule_serialize
 			value_save = static_cast<std::uint8_t>(byte_v);
 			this->crc = crc32_update(this->crc, value_save);
 			this->count++;
+
 			return true;
 		}
 		bool get_u32(std::uint32_t& value_save)
 		{
 			value_save = 0;
 
-			for (std::size_t i = 0; i < 4; i++)
+			for (std::size_t byte_index = 0; byte_index < 4; byte_index++)
 			{
 				std::uint8_t byte_v = 0;
 
@@ -185,7 +195,7 @@ namespace rule_serialize
 		{
 			value_save = 0;
 
-			for (std::size_t i = 0; i < 8; i++)
+			for (std::size_t byte_index = 0; byte_index < 8; byte_index++)
 			{
 				std::uint8_t byte_v = 0;
 
@@ -197,16 +207,16 @@ namespace rule_serialize
 
 			return true;
 		}
-		bool get_bytes(std::span<byte_t> bytes_save)
+		bool get_bytes(std::span<std::byte> bytes_save)
 		{
-			for (byte_t& byte_v : bytes_save)
+			for (std::byte& byte_v : bytes_save)
 			{
 				std::uint8_t value_v = 0;
 
 				if (this->get_u8(value_v) == false)
 					return false;
 
-				byte_v = static_cast<byte_t>(value_v);
+				byte_v = static_cast<std::byte>(value_v);
 			}
 
 			return true;

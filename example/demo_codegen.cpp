@@ -2,10 +2,8 @@
 
 int main()
 {
-	rule_vm_demo::desg::rule_desg<> vm;
-	rule_vm_demo::desg::rule_desg_text_error<rule_vm_demo::alloc_t> error_v;
-
-	constexpr std::string_view source_v = R"(
+	rule_vm_demo::machine vm;
+	constexpr std::string_view source = R"(
 defvar 0 {
     var a 0:0:0:0:8
 }
@@ -19,17 +17,9 @@ defcmd 0 {
 
 start defcmd 0
 )";
-
-	if (rule_vm_demo::load_text(vm, source_v, error_v) == false)
+	if (!rule_vm_demo::load(vm, source) || !vm.run_start())
 		return 1;
+	const std::optional<std::uint64_t> value = rule_vm_demo::read_qword(vm, 0, 0);
 
-	vm.run_start();
-
-	const std::optional<std::uint64_t> value_v = rule_vm_demo::read_qword(vm, 0, 0);
-	auto cmd_mgr_res = vm.get_owner().get_owner().get_cmd_set().get(0);
-	const bool generated_v = cmd_mgr_res.has_value() &&
-		cmd_mgr_res.value().get().get_content().get(10).has_value();
-	const bool ok_v = generated_v && value_v.has_value() && value_v.value() == 5;
-
-	return rule_vm_demo::expect("generated_command", ok_v) ? 0 : 1;
+	return rule_vm_demo::expect("generated_command", value.has_value() && *value == 5 && vm.get_kernel().get_command(0, 10).has_value()) ? 0 : 1;
 }

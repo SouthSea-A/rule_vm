@@ -30,10 +30,10 @@ namespace rule_var_cont_data_def
 	constexpr var_mgr_index INVALID_VAR_MGR_INDEX = std::numeric_limits<var_mgr_index>::max();
 
 	using var_cont_res = std::expected<void, kernel_error>;
-	template<typename T>
-	using var_cont_res_span = std::expected<std::span<T>, kernel_error>;
-	template<typename T, typename var_cont_alloc>
-	using var_cont_res_set = std::expected<std::reference_wrapper<std::vector<T, var_cont_alloc>>, kernel_error>;
-	template<typename T, typename var_cont_alloc>
-	using var_cont_res_set_const = std::expected<std::reference_wrapper<const std::vector<T, var_cont_alloc>>, kernel_error>;
+	template<typename type_t>
+	using var_cont_res_span = std::expected<std::span<type_t>, kernel_error>;
+	template<typename type_t, typename var_cont_alloc>
+	using var_cont_res_set = std::expected<std::reference_wrapper<std::vector<type_t, var_cont_alloc>>, kernel_error>;
+	template<typename type_t, typename var_cont_alloc>
+	using var_cont_res_set_const = std::expected<std::reference_wrapper<const std::vector<type_t, var_cont_alloc>>, kernel_error>;
 }

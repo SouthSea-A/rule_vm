@@ -1,40 +1,25 @@
-﻿#include <cstdio>
-
-#include "demo_common.h"
+﻿#include "demo_common.h"
 
 int main()
 {
-	rule_vm_demo::desg::rule_desg<> vm;
-	rule_vm_demo::desg::rule_desg_text_error<rule_vm_demo::alloc_t> error_v;
+	rule_vm_demo::machine vm;
+	rule_vm_demo::machine::text_error error;
 
-	constexpr std::string_view bad_source_v = R"(
-defvar 0 {
-    var a 0:0:0:0:8
-)";
-
-	if (vm.load_text(bad_source_v, error_v) == true)
+	if (vm.load_text("defvar 0 {\nvar a 0:0:0:0:8\n", error))
 		return 1;
-
-	std::printf(
-		"expected text error: line=%zu column=%zu message=%s\n",
-		error_v.line,
-		error_v.column,
-		error_v.message.c_str());
-
-	try
-	{
-		vm.throw_error(
-			rule_vm_demo::desg::rule_design_error::exec__internal,
-			"demo error");
-		return 2;
-	}
-	catch (const rule_vm_demo::desg::rule_design_error_throw& error_v)
-	{
-		std::printf(
-			"caught rule_design_error: code=%s message=%s\n",
-			std::string(rule_vm_demo::desg::rule_design_error_text(error_v.error_code)).c_str(),
-			error_v.error_msg.c_str());
-	}
-
-	return rule_vm_demo::expect("error_handling", true) ? 0 : 1;
+	if (!rule_vm_demo::expect("text_error_has_location", error.code != rule_design::rule_design_error::none && error.line != 0))
+		return 1;
+	constexpr std::string_view source = R"(
+defvar 0 {
+ var a 0:0:0:0:8 = 7
+}
+defcmd 0 {
+ div a, a, 0
+ ret
+}
+start defcmd 0
+)";
+	if (!rule_vm_demo::load(vm, source))
+		return 1;
+	return rule_vm_demo::expect("runtime_division_by_zero", !vm.run_start() && vm.status().error != rule_design::rule_design_error::none && rule_vm_demo::read_qword(vm, 0, 0) == 7) ? 0 : 1;
 }

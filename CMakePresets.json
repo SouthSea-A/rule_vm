@@ -8,7 +8,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "RULE_VM_BUILD_EXAMPLES": "ON",
-        "RULE_VM_BUILD_TESTS": "ON"
+        "RULE_VM_INSTALL": "ON"
       }
     }
   ],

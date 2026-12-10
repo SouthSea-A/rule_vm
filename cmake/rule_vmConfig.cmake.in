@@ -1,5 +1,7 @@
-@PACKAGE_INIT@
+﻿@PACKAGE_INIT@
 
 include("${CMAKE_CURRENT_LIST_DIR}/rule_vmTargets.cmake")
-
+if(NOT TARGET rule_vm::kernel)
+    add_library(rule_vm::kernel ALIAS rule_vm::rule_vm)
+endif()
 check_required_components(rule_vm)

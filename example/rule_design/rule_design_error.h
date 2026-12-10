@@ -158,14 +158,18 @@ namespace rule_design
 		using alloc_traits = typename std::allocator_traits<alloc_t>;
 		using char_alloc = typename alloc_traits::template rebind_alloc<char>;
 		using string_t = std::basic_string<char, std::char_traits<char>, char_alloc>;
+
 	public:
 		rule_design_error code = rule_design_error::none;
 		string_t message;
+
 	public:
 		explicit rule_design_error_info(const alloc_t& alloc_v = alloc_t()) :
-			message(char_alloc(alloc_v))
+		    message(char_alloc(alloc_v))
 		{
 		}
+
+	public:
 		bool has_error() const noexcept
 		{
 			return this->code != rule_design_error::none;
@@ -173,12 +177,14 @@ namespace rule_design
 		void clear()
 		{
 			this->code = rule_design_error::none;
+
 			this->message.clear();
 			return;
 		}
 		void set(rule_design_error code_v, std::string_view message_v)
 		{
 			this->code = code_v;
+
 			this->message.assign(message_v.begin(), message_v.end());
 			return;
 		}
@@ -189,10 +195,11 @@ namespace rule_design
 	public:
 		rule_design_error error_code = rule_design_error::none;
 		std::string error_msg;
+
 	public:
 		rule_design_error_throw() = delete;
 		rule_design_error_throw(rule_design_error error_code_v, const std::string& error_msg_v) :
-			error_code(error_code_v), error_msg(error_msg_v)
+		    error_code(error_code_v), error_msg(error_msg_v)
 		{
 		}
 	};

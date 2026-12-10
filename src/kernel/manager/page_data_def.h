@@ -11,24 +11,28 @@
 
 namespace rule_page
 {
-	template<typename T, std::size_t MAX, typename allocator_page = std::allocator<T>>
+	template<typename type_t, std::size_t MAX, typename allocator_page = std::allocator<type_t>>
 	class page;
 }
 
 namespace rule_page_data_def
 {
-	template<typename T, typename U>
+	template<typename type_t, typename other_t>
 	struct element
 	{
-		static_assert(std::numeric_limits<U>::is_integer, "位置索引类型无效");
-		U last;
-		U next;
-		T src;
-		template<typename...params>
-		constexpr element(U last_val, U next_val, params&&...src_val) noexcept(std::is_nothrow_constructible_v<T, params...>) :
-			src(std::forward<params>(src_val)...), last(last_val), next(next_val)
-		{
+	public:
+		static_assert(std::numeric_limits<other_t>::is_integer, "位置索引类型无效");
 
+	public:
+		other_t last;
+		other_t next;
+		type_t src;
+
+	public:
+		template<typename... params>
+		constexpr element(other_t last_val, other_t next_val, params&&... src_val) noexcept(std::is_nothrow_constructible_v<type_t, params...>) :
+		    src(std::forward<params>(src_val)...), last(last_val), next(next_val)
+		{
 		}
 	};
 
@@ -49,12 +53,12 @@ namespace rule_page_data_def
 	using page_result = std::expected<void, kernel_error>;
 	using page_result_pos = std::expected<index_page_pos, kernel_error>;
 	using page_result_index = std::expected<index_page, kernel_error>;
-	template<typename T>
-	using page_result_ref = std::expected<std::reference_wrapper<std::optional<element<T, index_page_pos>>>, kernel_error>;
-	template<typename T>
-	using page_result_const_ref = std::expected<std::reference_wrapper<const std::optional<element<T, index_page_pos>>>, kernel_error>;
-	template<typename T>
-	using page_result_src = std::expected<std::reference_wrapper<T>, kernel_error>;
-	template<typename T>
-	using page_result_const_src = std::expected<std::reference_wrapper<const T>, kernel_error>;
+	template<typename type_t>
+	using page_result_ref = std::expected<std::reference_wrapper<std::optional<element<type_t, index_page_pos>>>, kernel_error>;
+	template<typename type_t>
+	using page_result_const_ref = std::expected<std::reference_wrapper<const std::optional<element<type_t, index_page_pos>>>, kernel_error>;
+	template<typename type_t>
+	using page_result_src = std::expected<std::reference_wrapper<type_t>, kernel_error>;
+	template<typename type_t>
+	using page_result_const_src = std::expected<std::reference_wrapper<const type_t>, kernel_error>;
 }

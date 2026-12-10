@@ -1,93 +1,30 @@
 ﻿#pragma once
-#include "../kernel_namespace.h"
-#include <cstdint>
-#include <cstddef>
-#include <initializer_list>
-#include "rule_check_data_def.h"
+#include "rule_data_def.h"
 
-
-namespace rule_check
+namespace rule_vm
 {
-	inline bool check_cmd_info(rdata::rule_int_info& int_info_save, const rdata::rule_cmd_sgl& cmd_tgt_v, cmd_data::cmd_type cmd_tgt_t_v, std::size_t op_size_v)
+	inline result<void> check_command(const command_view& value, command_type type, std::size_t minimum_operands)
 	{
-		auto set_int_info_check = [&](rdata::rule_int_t check_int_res_v) -> void
-	    {
-			rdata::set_int_info
-			(
-				int_info_save,
-				check_int_res_v,
-				rdata::rule_int_info_base_error_t(std::in_place_type<std::monostate>, std::monostate()),
-				rdata::rule_int_info_cont(std::in_place_type<rdata::rule_int_info_cont_act>, cmd_tgt_v, std::nullopt, std::nullopt)
-			);
+		if (value.type.get() != type)
+			return std::unexpected(error{check_error{check_code::command_type_mismatch, type, value.type.get()}});
+		if (value.content.size() < minimum_operands)
+			return std::unexpected(error{check_error{check_code::operand_count_mismatch, minimum_operands, value.content.size()}});
 
-			return;
-		};
-
-		if (cmd_tgt_v.get_type().get() != cmd_tgt_t_v)
-		{
-			set_int_info_check(rdata::rule_int_t::check_cmd_t_no_match);
-			return false;
-		}
-
-		if (cmd_tgt_v.get_content_span().size() < op_size_v)
-		{
-			set_int_info_check(rdata::rule_int_t::check_cmd_op_size_no_match);
-			return false;
-		}
-
-		return true;
+		return {};
 	}
-	inline bool check_cmd_op_info(rdata::rule_int_info& int_info_save, const rdata::rule_cmd_sgl& rule_cmd_sgl_v, cmd_data::cmd_op_index op_index_check_v, cmd_data::cmd_op_type op_t_check_v, bool is_exc)
+	inline result<void> check_operand(const command_view& value, operand_index index, operand_kind kind, bool exclude = false)
 	{
-		const std::span<cmd_data::cmd_op_single>& cmd_op_span_tgt_ref = rule_cmd_sgl_v.get_content_span();
+		if (index >= value.content.size())
+			return std::unexpected(error{check_error{check_code::operand_count_mismatch, index, value.content.size()}});
+		if (kind == operand_kind::both)
+			return {};
 
-		if (static_cast<cmd_data::cmd_op_index>(cmd_op_span_tgt_ref.size()) <= op_index_check_v)
-		{
-			rdata::set_int_info
-			(
-				int_info_save,
-				rdata::rule_int_t::check_cmd_op_size_no_match,
-				rdata::rule_int_info_base_error_t(std::in_place_type<std::monostate>, std::monostate()),
-				rdata::rule_int_info_cont(std::in_place_type<rdata::rule_int_info_cont_act>, rule_cmd_sgl_v, op_index_check_v, std::nullopt)
-			);
-			return false;
-		}
+		const std::size_t actual = value.content[index].index();
+		const std::size_t expected = static_cast<std::size_t>(kind);
 
-		if (op_t_check_v == cmd_data::cmd_op_type::both)
-			return true;
+		if ((actual == expected) == exclude)
+			return std::unexpected(error{check_error{check_code::operand_kind_mismatch, expected, actual}});
 
-		const cmd_data::cmd_op_single& cmd_op_check_ref = cmd_op_span_tgt_ref[op_index_check_v];
-
-		bool t_comp_res = is_exc ^ (static_cast<cmd_data::cmd_op_type>(cmd_op_check_ref.index()) == op_t_check_v);
-
-		if (t_comp_res == false)
-		{
-			rdata::set_int_info
-			(
-				int_info_save,
-				rdata::rule_int_t::check_cmd_op_t_no_match,
-				rdata::rule_int_info_base_error_t(std::in_place_type<std::monostate>, std::monostate()),
-				rdata::rule_int_info_cont(std::in_place_type<rdata::rule_int_info_cont_act>, rule_cmd_sgl_v, op_index_check_v, cmd_op_check_ref)
-			);
-			return false;
-		}
-
-		return true;
-	}
-	inline bool check_cmd_op_info_mul(rdata::rule_int_info& int_info_save, const std::initializer_list<check_data::ck_cmd_op_set>& op_check_set)
-	{
-		typename std::initializer_list<check_data::ck_cmd_op_set>::const_iterator op_check_set_it = op_check_set.begin();
-
-		if (op_check_set_it == op_check_set.end())
-			return true;
-
-		do
-		{
-			if (check_cmd_op_info(int_info_save, op_check_set_it->get_cmd_sgl_tgt().get(), op_check_set_it->get_op_index(), op_check_set_it->get_op_t(), op_check_set_it->get_is_exc()) == false)
-				return false;
-
-		} while (++op_check_set_it != op_check_set.end());
-
-		return true;
+		return {};
 	}
 }

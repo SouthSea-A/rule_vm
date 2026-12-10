@@ -1,42 +1,25 @@
-﻿#include <cstdio>
-#include <filesystem>
-#include <string>
-
-#include "demo_common.h"
-
-#ifndef RULE_VM_EXAMPLE_DIR
-#define RULE_VM_EXAMPLE_DIR "example/programs"
-#endif
+﻿#include "demo_common.h"
 
 int main(int argc, char** argv)
 {
-	rule_vm_demo::desg::rule_desg<> vm;
-	rule_vm_demo::desg::rule_desg_text_error<rule_vm_demo::alloc_t> error_v;
+	rule_vm_demo::machine vm;
+	rule_vm_demo::machine::text_error error;
+	const std::filesystem::path path = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path(__FILE__).parent_path() / "programs/jit_expr.rule";
 
-	const std::filesystem::path program_v =
-		argc > 1
-			? std::filesystem::path(argv[1])
-			: std::filesystem::path(RULE_VM_EXAMPLE_DIR) / "jit_expr.rule";
-
-	if (vm.load_text_file(program_v, error_v) == false)
+	if (!vm.load_text_file(path, error))
 	{
-		std::printf(
-			"load_text_file failed: %s line=%zu column=%zu message=%s\n",
-			program_v.string().c_str(),
-			error_v.line,
-			error_v.column,
-			error_v.message.c_str());
+		std::cerr << error.line << ':' << error.column << ' ' << error.message << '\n';
+
 		return 1;
 	}
+	if (!vm.run_start())
+	{
+		std::cerr << "runtime error=" << static_cast<unsigned>(vm.status().error) << " steps=" << vm.status().steps << " index=" << (vm.status().location ? vm.status().location->command : 99999) << "\n";
 
-	vm.run_start();
+		return 2;
+	}
+	const bool third = path.filename() == "jit_expr3.rule";
+	const std::optional<std::uint64_t> value = rule_vm_demo::read_qword(vm, 0, third ? 6 : 4);
 
-	// jit_expr.rule 的模板：a=6, b=2, c=3, op1=add, op2=mul
-	// 它在运行时把选中的指令复制到 100/101，再执行，结果为 24。
-	const std::optional<std::uint64_t> result_v =
-		rule_vm_demo::read_qword(vm, 0, 4);
-
-	const bool ok_v = result_v.has_value() && result_v.value() == 24;
-
-	return rule_vm_demo::expect("template_codegen", ok_v) ? 0 : 1;
+	return rule_vm_demo::expect("template_codegen", value == (third ? 19 : 24) && vm.get_kernel().get_command(0, 100).has_value() && vm.get_kernel().get_command(0, 101).has_value()) ? 0 : 1;
 }

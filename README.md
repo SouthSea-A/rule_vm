@@ -1,4 +1,4 @@
-﻿# rule_vm
+# rule_vm
 
 > 一个 header-only、C++23、**可自修改、可序列化**的规则虚拟机。
 
@@ -13,7 +13,7 @@
 - **操作数**：`imm` / `var` / `cmd` 三态，用 `handle_type` 描述解释方式；
 - **调用栈与 ip**：保存执行位置和嵌套调用；
 - **命令定义表**：`cmd_type` → 函数指针；
-- **序列化层**：把上述全部状态写成带 CRC 的二进制文件。
+- **序列化层**：把变量、命令、调用栈和绝对 ip 写入带 CRC 的二进制文件。
 
 因此，指令集不需要在编译期固定。调用方可以在 `rule_kit` 之上定义自己的 `cmd_type`、变量类型和 handler；内核只负责存储、解析、转换、执行和保存。
 
@@ -22,7 +22,7 @@
 |目的|内核中的体现|意义|
 |---|---|---|
 |**可自修改**|变量和命令都能在运行路径中被改写；`var_ptr` / `cmd_ptr` 可从变量内容中间接读取目标；命令 handler 可通过门面写回变量/命令|规则可以修改自己的数据，甚至改写后续要执行的规则|
-|**可序列化**|header + var + cmd + stack/ip + CRC32；保存完整 VM 状态，加载后可 `resume`|程序状态可以持久化、迁移、恢复，而不是只能从入口重跑|
+|**可序列化**|header + var + cmd + stack/ip + CRC32；保存变量、命令、调用栈和 ip，加载后可 `resume`|程序状态可以持久化、迁移、恢复，而不是只能从入口重跑|
 |**可嵌入**|header-only；allocator 贯穿；回调是函数指针；`rule_kit` 是唯一门面|可作为一个库嵌进宿主，不依赖固定运行时或文本前端|
 
 ### 设计核心：绝对索引
@@ -31,11 +31,11 @@
 
 |对象|绝对定位|说明|
 |---|---|---|
-|命令|`cmd_set_index + cmd_index`|`run_ip` 就是这两个索引；跳转/保存/恢复都用它|
+|命令|`cmd_set_index + cmd_index`|`instruction_pointer` 就是这两个索引；跳转/保存/恢复都用它|
 |变量|`var_mgr_index + var_index`|变量资源实例 + 变量编号；不依赖对象地址|
 |操作数区间|`begin + width`|变量按字节；命令按 `cmd_op_single` 个数|
 |命令内容|`cmd_sgl.index + content`|命令视图 + 操作数视图|
-|调用栈|`run_ip` 序列|保存的是索引位置，不是函数指针|
+|调用栈|`instruction_pointer` 序列|保存的是索引位置，不是函数指针|
 
 这带来几个直接结果：
 
@@ -58,9 +58,11 @@
 
 ## 目录
 
+各内核模块的职责、数据结构、接口和失败边界见 [内核模块详解](docs/README.md)。
+
 |入门|深入|
 |---|---|
-|[简介](#简介)<br>[一页速览](#一页速览)<br>[语法特性](#语法特性)<br>[项目结构](#项目结构)<br>[快速开始](#快速开始)<br>[内核能做什么](#内核能做什么)|[内核基本语法规则](#内核基本语法规则)<br>[rule_kit 门面](#rule_kit-门面)<br>[Example](#example)<br>[序列化](#序列化)<br>[异常捕获](#异常捕获)|
+|[简介](#简介)<br>[注意事项](#注意事项)<br>[一页速览](#一页速览)<br>[语法特性](#语法特性)<br>[项目结构](#项目结构)<br>[快速开始](#快速开始)<br>[内核能做什么](#内核能做什么)<br>[组件](#组件)<br>[编译与测试](#编译与测试)|[内核基本语法规则](#内核基本语法规则)<br>[rule_kit 门面](#rule_kit-门面)<br>[执行位置与指令指针](#执行位置与指令指针)<br>[底层序列化接口](#底层序列化接口)<br>[Example](#example)<br>[序列化](#序列化)<br>[异常捕获](#异常捕获)<br>[从原项目迁移](#从原项目迁移)|
 
 ## 一页速览
 
@@ -74,8 +76,8 @@
 |变量如何存？|按 `var_index` 排序；每个变量是稀疏块，`begin/width` 按字节|
 |命令如何存？|dense；`begin/width` 按 `cmd_op_single` 个数|
 |如何自修改？|handler 通过门面写变量/命令；`*_ptr` 支持间接目标|
-|如何自动生成指令？|构造 `cmd_op_single` → `transform` → 装载期 `add_set_cmd_set`；运行期用 `alloc` 写入|
-|如何序列化？|固定 raw bytes 布局 + 大端字段 + CRC32|
+|如何自动生成指令？|装载期构造操作数并用 `add_command`；运行期分配并同步写入|
+|如何序列化？|RVM2 分段布局 + 大端结构字段 + CRC32|
 |如何恢复？|`load` 恢复 var/cmd/stack/ip，再 `resume`|
 |如何扩展？|定义 `cmd_type`、handler、变量类型编号，不改内核|
 
@@ -93,7 +95,7 @@
 |**raw bytes**|字段按 `uint64` 大端；固定 16/48/56 字节布局|`裸字节序列化布局`|
 |**transform**|只做编码/解码，不检查资源存在性和范围|`transform 规则`|
 |**自修改**|变量/命令可写；handler 可在执行中改写后续规则|`自修改如何组合出来`|
-|**指令生成**|操作数 + 命令类型 + 写入；装载期 `add_set_cmd_set`，运行期 `alloc`|`指令自动生成`|
+|**指令生成**|操作数 + 命令类型 + 写入；装载期 `add_command`，运行期 `allocate`|`指令自动生成`|
 |**完整序列化**|header + var + cmd + stack/ip + CRC32|`序列化`|
 
 ## 阅读路线
@@ -116,10 +118,10 @@
 | 数据语法 | `imm` / `var` / `cmd` 三态操作数；`handle_type` 数据驱动 |
 | 存储 | 变量稀疏块、命令 dense 块、分页管理器、order/pos 缓存 |
 | 生命周期 | 资源引用计数、变量引用计数、命令删除 |
-| 回调 | 4 个函数指针回调；组合 `outer`，无 `std::function` |
-| 序列化 | 流式读写、固定 raw 布局、CRC32、magic/version/`sizeof` 校验 |
-| 错误 | 统一 `kernel_error`；诊断 `rule_int_info`；不可回滚抛 `kernel_error_throw` |
-| 内存 | 单一 allocator 贯穿；门面复用操作数缓冲 |
+| 回调 | hook、指令中断与执行错误三类函数指针 |
+| 序列化 | 流式读写、RVM2 分段布局、版本/布局/长度和标准 CRC32 校验 |
+| 错误 | 统一 `kernel_error`；诊断 `rule_vm::error`；不可回滚抛 `kernel_error_throw` |
+| 内存 | 单一 allocator 贯穿；门面使用调用方提供的操作数缓冲 |
 | 部署 | header-only，C++23 |
 
 ## 项目结构
@@ -130,23 +132,46 @@ rule_vm/
 ├── CMakePresets.json
 ├── README.md
 ├── LICENSE
-├── .github/workflows/ci.yml
-├── cmake/
-│   └── rule_vmConfig.cmake.in
 ├── src/
-│   ├── rule_kit.h              # 内核公开入口
-│   └── kernel/                 # error / manager / variable / command /
-│                               # resource / actuator / rule / serialize
+│   ├── rule_kit.h
+│   └── kernel/
+│       ├── kernel_namespace.h
+│       ├── actuator/
+│       ├── allocation/
+│       ├── command/
+│       ├── error/
+│       ├── manager/
+│       ├── parsing/
+│       ├── resource/
+│       ├── rule/
+│       ├── serialize/
+│       ├── target_codec/
+│       ├── transformation/
+│       ├── variable/
+│       └── writing/
 ├── example/
-│   ├── rule_design.h           # rule_desg 入口
+│   ├── demo_basic.cpp
+│   ├── demo_manual.cpp
+│   ├── demo_self_modify.cpp
+│   ├── demo_codegen.cpp
+│   ├── demo_serialize.cpp
+│   ├── demo_copy.cpp
+│   ├── demo_error.cpp
+│   ├── demo_template.cpp
+│   ├── demo_common.h
+│   ├── rule_design.h
 │   ├── rule_design_text.h
-│   ├── rule_design/            # 示例指令集与文本前端
-│   ├── demo_*.cpp              # 可运行示例
-│   └── programs/               # .rule 示例脚本
-└── tests/                      # 内核与示例测试
+│   ├── rule_design/
+│   └── programs/
+├── docs/
+│   ├── README.md              # 内核模块索引
+│   └── 各模块详解
+└── cmake/
+    ├── rule_vmConfig.cmake.in
+    └── ExternalCMakeLists.txt
 ```
 
-`src/` 只放内核；`example/` 放 `rule_desg` 和演示代码。内核不依赖 `example/`。
+src/kernel 保留重构后的独立模块目录：allocation、parsing、transformation、target_codec、writing 等各自维护实现和依赖，rule 目录只组合状态与门面。`example/` 包含可直接运行的示例和文本程序；`cmake/` 提供外部构建模板。
 
 ## 快速开始
 
@@ -156,7 +181,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Windows / 多配置生成器：
+使用 Visual Studio 等多配置生成器时，构建和测试均指定 `Release`。
 
 ```powershell
 cmake -S . -B build
@@ -164,14 +189,14 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-只构建内核库：
+只使用 header-only 内核时可关闭示例。
 
 ```bash
-cmake -S . -B build -DRULE_VM_BUILD_TESTS=OFF -DRULE_VM_BUILD_EXAMPLES=OFF
+cmake -S . -B build -DRULE_VM_BUILD_EXAMPLES=OFF
 cmake --build build
 ```
 
-也可以使用 CMake Presets：
+也可以使用 CMake 3.25 或更高版本的预设。
 
 ```bash
 cmake --preset default
@@ -192,17 +217,33 @@ target_link_libraries(your_target PRIVATE rule_vm::rule_vm_example)
 构建出的示例：
 
 ```text
-build/demo_basic          # 文本程序装载与执行
+build/demo_basic           # 文本程序装载与执行
 build/demo_manual         # C++ 直接构造类汇编程序
 build/demo_self_modify    # 自修改命令
 build/demo_codegen        # 指令自动生成
 build/demo_serialize      # 保存/加载/resume
-build/demo_copy           # 快照复制
+build/demo_copy           # 快照复制与移动
 build/demo_error          # 文本与运行时错误
 build/demo_template       # 模板代码 + 自生成表达式
 ```
 
 单配置生成器通常输出到 `build/`；Visual Studio 多配置生成器输出到 `build/Release/`（`.exe` 后缀）。
+
+
+## 安装与 find_package
+
+```powershell
+cmake --install build --prefix "C:/sdk/rule_vm"
+```
+
+```cmake
+find_package(rule_vm CONFIG REQUIRED)
+target_link_libraries(your_application PRIVATE rule_vm::rule_vm)
+```
+
+示例层可链接 rule_vm::rule_vm_example。 安装内容含模块文档，可从安装说明同目录下的 `docs/README.md` 进入。文档中指向源码和示例的相对链接可在解压后的源码目录中打开。安装后可通过导出的 CMake 目标使用 `rule_kit.h` 或 `rule_design.h`。
+
+独立宿主构建可将 [ExternalCMakeLists.txt](cmake/ExternalCMakeLists.txt) 复制为自己的 CMakeLists.txt，设置 RULE_VM_ROOT 指向含 src/rule_kit.h 的目录。
 
 ## 内核能做什么
 
@@ -211,13 +252,13 @@ build/demo_template       # 模板代码 + 自生成表达式
 |能力|如何实现|内核提供的支撑|
 |---|---|---|
 |**规则/策略执行**|把策略编译成 `cmd_type + 操作数`，注册 handler 后 `run`|命令池、操作数、执行器、回调|
-|**类汇编程序**|每条命令有绝对 `(cmd_set_index, cmd_index)`|`run_ip`、命令索引、`cmd_sgl`|
-|**自修改规则**|handler 写变量/命令；`var_ptr`/`cmd_ptr` 间接定位|`write_op_cont_span`、`add_set_*`、`*_ptr`|
-|**指令自动生成**|构造 `cmd_op_single` → `transform` → 装载期写入或运行期 `alloc`|`transform`、`add_set_cmd_set`、`alloc`|
+|**类汇编程序**|每条命令有绝对 `(cmd_set_index, cmd_index)`|`instruction_pointer`、命令索引、`cmd_sgl`|
+|**自修改规则**|handler 写变量/命令；`var_ptr`/`cmd_ptr` 间接定位|`call.write`、`add_variable` / `add_command`、`*_ptr`|
+|**指令自动生成**|构造 `cmd_op_single` → `transform` → 装载期写入或运行期 `allocate`|`transform`、`add_command`、`allocate`|
 |**间接寻址/表驱动**|变量中保存 48 字节 `var_target`/`cmd_target`|`var_ptr` / `cmd_ptr`|
 |**持久化快照**|保存 header + var + cmd + stack/ip + CRC|`save` / `load` / `resume`|
-|**多实例隔离**|每个实例一个 `rule_kit` + `outer`|allocator、`rule_kit_outer`|
-|**调试/审计**|打印 `ip`、操作数索引、`rule_int_info`|绝对索引、诊断上下文、回调|
+|**多实例隔离**|每个实例一个 `rule_kit` 与宿主状态|allocator、显式用户状态引用|
+|**调试/审计**|打印 `ip`、操作数索引、`rule_vm::error`|绝对索引、诊断上下文、回调|
 |**宿主嵌入**|把内核当 header-only 库；handler 由宿主提供|无固定运行时、函数指针回调、allocator|
 
 它不会替代宿主做这些事：
@@ -239,32 +280,32 @@ build/demo_template       # 模板代码 + 自生成表达式
 | command | `src/kernel/command` | `rule_cmd` / `rule_cmd_data_def` | 命令表与操作数 |
 | resource | `src/kernel/resource` | `rule_rc` / `rule_rc_data_def` | 引用计数资源 |
 | actuator | `src/kernel/actuator` | `rule_act` / `rule_act_data_def` / `rule_act_concept` | 解释循环、栈、回调 |
-| rule | `src/kernel/rule` | `rule_tool` / `rule_data_def` / `rule_check` / `rule_parse` / `rule_transform` / `rule_write` / `rule_alloc` | 指令流水线与用户门面 |
+| rule | [src/kernel/rule](src/kernel/rule) | rule_vm | 持有程序状态、组合门面与指令上下文 |
+| allocation | [src/kernel/allocation](src/kernel/allocation) | rule_alloc | 分配、释放、位置同步适配 |
+| parsing | [src/kernel/parsing](src/kernel/parsing) | rule_parse | 纯解析、批量与可选分配 |
+| target codec | [src/kernel/target_codec](src/kernel/target_codec) | rule_target_codec | 六字段目标编解码 |
+| transformation | [src/kernel/transformation](src/kernel/transformation) | rule_transform | 标量及操作数转换 |
+| writing | [src/kernel/writing](src/kernel/writing) | rule_write | 写入计划、复制、转换及资源写回 |
 | serialize | `src/kernel/serialize` | `rule_serialize` 及各子模块 | 保存与恢复 |
 
 依赖方向：
 
-```text
-rule_tool / rule_kit
-        ↓
-rule_check / rule_parse / rule_transform / rule_write / rule_alloc
-        ↓
-resource
-        ↓
-command / variable
-        ↓
-manager / page / cache
-        ↓
-error
-```
+~~~text
+rule_vm::rule / rule_vm::rule_kit
+    ├─ actuator → resource → command / variable → manager / page / cache
+    ├─ parsing → target_codec
+    ├─ writing → transformation → target_codec
+    ├─ allocation → resource
+    └─ serialize → 变量、命令、栈和各段定义
+~~~
 
-`actuator` 只依赖标准库和自身数据定义。
+纯解析、纯写入与资源及位置适配分别提供头文件。基础容器的同步接口由各层通用操作组成。
 
 ## 命名空间
 
 内核不使用全局 `using namespace`。
 
-内部短别名集中在 `kernel_namespace.h`：
+内部短别名定义在各层的 namespace 头中：
 
 ```cpp
 namespace pg        = ::rule_page;
@@ -275,8 +316,6 @@ namespace cmd_data  = ::rule_cmd_data_def;
 namespace var_data  = ::rule_var_data_def;
 namespace var_cont_data = ::rule_var_cont_data_def;
 namespace act_data  = ::rule_act_data_def;
-namespace rdata     = ::rule_data_def;
-namespace tool      = ::rule_tool;
 ```
 
 这些别名是内核内部约定，不是对外 API。
@@ -287,7 +326,7 @@ namespace tool      = ::rule_tool;
 #include "rule_kit.h"
 ```
 
-公开类型统一在 `namespace rule_kit` 中，类型名统一以 `rule_kit_` 开头。
+公开门面与短类型别名统一在 namespace rule_vm 中。
 
 ## 内核错误
 
@@ -349,37 +388,9 @@ public:
 
 它不继承 `std::exception`，必须单独捕获。
 
-### rule_int_info
+### 门面错误与执行诊断
 
-`rule_int_info` 是执行诊断上下文，不是第二套错误枚举。
-
-```cpp
-struct rule_int_info
-{
-public:
-    rule_int_t type_int;
-    rule_int_info_base_error_t type_base_int;
-    rule_int_info_cont cont_int;
-};
-```
-
-`type_base_int` 可以携带 `kernel_error`。
-
-`cont_int` 是以下类型之一：
-
-```cpp
-rule_int_info_cont_var
-rule_int_info_cont_cmd
-rule_int_info_cont_act
-```
-
-它用于说明：
-
-- 哪个变量/指令；
-- 哪个 manager；
-- 哪个 index；
-- 哪个操作数/位置/宽度；
-- 失败阶段。
+rule_vm::result<type_t> 是 std::expected<type_t, rule_vm::error>。error.cause 保留内核错误、纯解析、分配式解析、分配、写入、资源写入或检查诊断的原类型，error.source 可携带操作数坐标。用 std::get_if 可查具体错误。handler 可用 call.fail(result.error()) 返回 control::error。on_interrupt 处理指令结果，on_error 处理执行器定位、资源和查表错误。
 
 ## manager 层
 
@@ -387,9 +398,9 @@ rule_int_info_cont_act
 
 ```cpp
 template<
-    typename T,
+    typename type_t,
     std::size_t MAX = mgr_data::BLOCK_SIZE_DEFAULT,
-    typename allocator_manager = std::allocator<T>>
+    typename allocator_manager = std::allocator<type_t>>
 class manager;
 ```
 
@@ -398,57 +409,97 @@ class manager;
 |类型别名|原类型|注释|
 |---|---|---|
 |**allocator_type**|`allocator_manager`|分配器|
-|**value_type**|`T`|元素类型|
+|**value_type**|`type_t`|元素类型|
 |**size_type**|`std::size_t`|数量类型|
 |**difference_type**|`std::ptrdiff_t`|迭代器差值|
-|**pointer / reference / reference_const**|`T*` / `T&` / `const T&`|元素访问类型|
-|**iterator / const_iterator**|`manager_iterator_x<false, T, MAX, allocator_manager>` / `manager_iterator_x<true, T, MAX, allocator_manager>`|迭代器|
-|**reverse_iterator / const_reverse_iterator**|`std::reverse_iterator<iterator>`|反向迭代器|
+|**pointer / reference / reference_const**|`type_t*` / `type_t&` / `const type_t&`|元素访问类型|
+|**iterator / const_iterator**|`manager_iterator_x<false, type_t, MAX, allocator_manager>` / `manager_iterator_x<true, type_t, MAX, allocator_manager>`|迭代器|
+|**reverse_iterator / const_reverse_iterator**|`std::reverse_iterator<iterator>` / `std::reverse_iterator<const_iterator>`|反向迭代器|
 |**result_iterator**|`std::expected<iterator, kernel_error>`|返回迭代器的结果|
 |**result_const_iterator**|`std::expected<const_iterator, kernel_error>`|常量版本|
+|**result_reverse_iterator / result_const_reverse_iterator**|`std::expected<reverse_iterator, kernel_error>` / `std::expected<const_reverse_iterator, kernel_error>`|反向操作的结果类型|
 
 #### 构造接口
 
 |接口签名|注释|
 |---|---|
-|**manager()**|无参数。默认构造，使用默认分配器。|
-|**explicit manager(const allocator_manager& allocator_val)**|`allocator_val` 为管理器分配器。|
-|**explicit manager(const std::initializer_list<T>& params_list, const allocator_manager& allocator_val = allocator_manager())**|`params_list` 为初始元素列表；`allocator_val` 为分配器。插入失败抛 `kernel_error_throw`。|
-|**template<std::forward_iterator iterator_type> explicit manager(const iterator_type& it_begin, const iterator_type& it_end, const allocator_manager& allocator_val = allocator_manager())**|`it_begin/it_end` 为元素区间；`allocator_val` 为分配器。插入失败抛 `kernel_error_throw`。|
-|**manager(const manager& other_val)**|`other_val` 为复制源。|
-|**manager(manager&& other_val) noexcept**|`other_val` 为移动源；不抛异常。|
+|**`manager()`**|无参数。默认构造，使用默认分配器。|
+|**`explicit manager(const allocator_manager& allocator_val)`**|`allocator_val` 为管理器分配器。|
+|**`explicit manager(const std::initializer_list<type_t>& params_list, const allocator_manager& allocator_val = allocator_manager())`**|`params_list` 为初始元素列表；`allocator_val` 为分配器。插入失败抛 `kernel_error_throw`。|
+|**`template<std::forward_iterator iterator_type> explicit manager(const iterator_type& it_begin, const iterator_type& it_end, const allocator_manager& allocator_val = allocator_manager())`**|`it_begin/it_end` 为元素区间；`allocator_val` 为分配器。插入失败抛 `kernel_error_throw`。|
+|**`manager(const manager& other_val)`**|`other_val` 为复制源。|
+|**`manager(manager&& other_val) noexcept`**|`other_val` 为移动源；不抛异常。|
 
 #### 成员接口
 
 |接口签名|注释|
 |---|---|
-|**constexpr std::size_t size() const noexcept**|无参数。返回当前元素数量（高水位，可能包含已删除但尚未整理的空洞）。不抛异常。|
-|**constexpr bool empty() const noexcept**|无参数。返回是否没有元素。不抛异常。|
-|**mgr_data::manager_result_src_ref<T> push_back(const T& src_new)**|`src_new` 为要插入的元素。返回新元素引用；失败返回 `kernel_error`。|
-|**mgr_data::manager_result pop_back()**|无参数。删除尾元素；空时返回错误。|
-|**template<typename...params> mgr_data::manager_result_src_ref<T> emplace(const const_iterator& it_emplace, params&&...src_new)**|`it_emplace` 为插入位置迭代器；`src_new...` 为元素构造参数。返回新元素引用；失败返回 `kernel_error`。|
-|**template<typename...params> mgr_data::manager_result_src_ref<T> emplace_back(params&&...src_new)**|`src_new...` 为元素构造参数。返回尾部新元素引用。|
-|**template<typename...params> result_iterator insert(const const_iterator& it_insert, params&&...src_new)**|`it_insert` 为插入位置；`src_new...` 为元素构造参数。返回新位置迭代器；失败返回错误。|
-|**mgr_data::manager_result erase(const const_iterator& it_erase)**|`it_erase` 为要删除的迭代器位置。返回成功/错误；另有 `iterator`/反向迭代器重载。|
-|**mgr_data::manager_result_src_ref<T> at(std::size_t order)**|`order` 为逻辑顺序下标。返回元素引用；越界返回错误。另有 const 版本。|
-|**mgr_data::manager_result_src_ref<T> front()**|无参数。返回首元素引用；空时返回错误。|
-|**mgr_data::manager_result_src_ref<T> back()**|无参数。返回尾元素引用；空时返回错误。|
-|**mgr_data::manager_result_src_const_ref<T> operator[](std::size_t order) const**|`order` 为逻辑顺序下标。返回常量元素引用；越界返回错误。|
-|**iterator begin() noexcept / const_iterator begin() const noexcept**|无参数。返回起始迭代器。不抛异常。|
-|**iterator end() noexcept / const_iterator end() const noexcept**|无参数。返回结束迭代器。不抛异常。|
-|**reverse_iterator rbegin() noexcept / rend() noexcept**|无参数。返回反向迭代器。不抛异常。|
-|**bool is_valid(const iterator& it) const noexcept**|`it` 为待检查迭代器。返回它是否属于本管理器；另有 const/reverse 版本。不抛异常。|
-|**void clear() noexcept**|无参数。清空元素，不释放全部分配器容量。不抛异常。|
-|**void swap(manager& right) noexcept**|`right` 为另一个管理器。交换两者状态。不抛异常。|
-|**mgr_data::manager_result shrink_to_fit()**|无参数。收缩内部容量；失败返回错误。|
+|**`constexpr std::size_t size() const noexcept`**|无参数。返回当前有效元素数量。不抛异常。|
+|**`constexpr bool empty() const noexcept`**|无参数。返回是否没有元素。不抛异常。|
+|**`mgr_data::manager_result_src_ref<type_t> push_back(const type_t& src_new)`**|`src_new` 为要插入的元素。返回新元素引用；失败返回 `kernel_error`。|
+|**`mgr_data::manager_result pop_back()`**|无参数。删除尾元素；空时返回错误。|
+|**`template<typename...params> mgr_data::manager_result_src_ref<type_t> emplace(const const_iterator& it_emplace, params&&...src_new)`**|`it_emplace` 为插入位置迭代器；`src_new...` 为元素构造参数。返回新元素引用；失败返回 `kernel_error`。|
+|**`template<typename...params> mgr_data::manager_result_src_ref<type_t> emplace_back(params&&...src_new)`**|`src_new...` 为元素构造参数。返回尾部新元素引用。|
+|**`template<typename...params> result_iterator insert(const const_iterator& it_insert, params&&...src_new)`**|`it_insert` 为插入位置；`src_new...` 为元素构造参数。返回新位置迭代器；失败返回错误。|
+|**`mgr_data::manager_result erase(const const_iterator& it_erase)`**|`it_erase` 为要删除的迭代器位置。返回成功/错误；另有 `iterator`/反向迭代器重载。|
+|**`mgr_data::manager_result_src_ref<type_t> at(std::size_t order)`**|`order` 为逻辑顺序下标。返回元素引用；越界返回错误。另有 const 版本。|
+|**`mgr_data::manager_result_src_ref<type_t> front()`**|返回首元素引用；常量重载返回常量引用。空时返回错误。|
+|**`mgr_data::manager_result_src_ref<type_t> back()`**|返回尾元素引用；常量重载返回常量引用。空时返回错误。|
+|**`mgr_data::manager_result_src_const_ref<type_t> operator[](std::size_t order) const`**|`order` 为逻辑顺序下标。返回常量元素引用；越界返回错误。|
+|**`iterator begin() noexcept / const_iterator begin() const noexcept`**|无参数。返回起始迭代器。不抛异常。|
+|**`iterator end() noexcept / const_iterator end() const noexcept`**|无参数。返回结束迭代器。不抛异常。|
+|**`reverse_iterator rbegin() noexcept / rend() noexcept`**|无参数。返回反向迭代器。不抛异常。|
+|**`bool is_valid(const iterator& it) const noexcept`**|`it` 为待检查迭代器。返回它是否属于本管理器；另有 const 和反向迭代器版本。不抛异常。|
+|**`void clear() noexcept`**|无参数。清空元素，不释放全部分配器容量。不抛异常。|
+|**`void swap(manager& right) noexcept`**|`right` 为另一个管理器。交换两者状态。不抛异常。|
+|**`mgr_data::manager_result shrink_to_fit()`**|无参数。收缩内部容量；失败返回错误。|
 
-`_ex` 变体（`insert_ex` / `erase_ex` / `emplace_ex` / `emplace_back_ex`）额外接收迭代器游标，用于避免重复定位；返回类型和错误语义与对应普通版本一致。管理器没有 `del_ex`。
+#### 迭代、下标与赋值
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`cbegin() / cend()`** | `const_iterator` | 取得常量正向边界。 |
+| **`crbegin() / crend()`** | `const_reverse_iterator` | 取得常量反向边界。常量容器也可用常量重载的 `rbegin()` / `rend()`。 |
+| **`operator[](order)`** | `manager_result_src_ref<type_t> / manager_result_src_const_ref<type_t>` | 按逻辑顺序访问元素，常量对象取得常量引用；越界返回错误。 |
+| **`insert(position, values...)`** | `result_iterator / result_reverse_iterator` | 除常量正向重载外，还接受可变正向、可变反向和常量反向位置。 |
+| **`operator=(values) / operator=(other) / operator=(std::move(other))`** | `manager&` | 从初始化列表、复制源或移动源替换内容。 |
+
+#### 同步接口
+
+`cursor` 是正向 `iterator&` 或 `const_iterator&`。支持反向的操作位置可用反向迭代器。一次只维护传入的游标，需要时重新取得其他视图。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`sync_insert(position, cursor, values...)`** | `result_iterator / result_reverse_iterator` | 插入元素并保持游标指向原元素；返回值方向与插入位置一致。 |
+| **`sync_emplace(position, cursor, values...)`** | `manager_result_src_ref<type_t>` | 在正向位置构造元素，返回新元素引用。 |
+| **`sync_emplace_back(cursor, values...)`** | `manager_result_src_ref<type_t>` | 在尾部构造元素，原有元素游标保持有效。 |
+| **`sync_push_back(value, cursor)`** | `manager_result_src_ref<type_t>` | 复制元素到尾部，原有元素游标保持有效。 |
+| **`sync_erase(position, cursor)`** | `manager_result` | 删除正向或反向位置；若游标指向被删元素，则移至后继或 `end()`。 |
+| **`sync_pop_back(cursor)`** | `manager_result` | 删除尾元素并维护游标；空容器返回错误。 |
+| **`sync_clear(cursor) noexcept`** | `void` | 清空容器，将属于本容器的游标设为 `end()`。 |
+| **`sync_shrink_to_fit(cursor)`** | `manager_result` | 整理各页并收缩内部存储，游标坐标无需重新定位。 |
+
+#### manager_iterator_x
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`manager_iterator_x() / manager_iterator_x(manager) / manager_iterator_x(other)`** | 构造 | 创建无归属迭代器、所属容器的结束迭代器或复制游标。构造常量迭代器时也可从可变迭代器转换。 |
+| **`get_manager_ref() / get_order()`** | `容器指针 / std::size_t` | 读取所属容器和全局逻辑顺序。 |
+| **`get_order_block() / get_block_index() / get_block_order()`** | `std::size_t / index_manager_block / std::size_t` | 读取块顺序、块索引和块内顺序；这些是游标坐标。 |
+| **`set_manager_ref(ptr) / set_order(order)`** | `void` | 设置所属容器及全局顺序，供底层同步代码使用。 |
+| **`set_order_block(order) / set_block_index(index) / set_block_order(order)`** | `void` | 直接设置块坐标，调用者需保持各坐标一致。 |
+| **`is_valid() / invalidate()`** | `bool / void` | 检查迭代器状态，或使该迭代器失效。容器归属检查使用 `manager::is_valid`。 |
+| **`operator* / operator-> / operator[]`** | `引用 / 指针 / 引用` | 访问当前元素或相对位置；迭代器必须可解引用。 |
+| **`operator++ / operator-- / operator+= / operator-= / operator+ / operator-`** | `迭代器或差值` | 按随机访问迭代器规则移动；两迭代器相减要求同属一个容器。 |
+| **`operator== / operator!= / operator< / operator<= / operator> / operator>=`** | `bool` | 比较迭代器；顺序比较要求同属一个容器。 |
+
+实现位于 [manager_iterator.h](src/kernel/manager/manager_iterator.h)。
 
 ### page
 
 ```cpp
 template<
-    typename T,
+    typename type_t,
     std::size_t MAX,
     typename allocator_page>
 class page;
@@ -458,28 +509,29 @@ class page;
 
 |接口签名|注释|
 |---|---|
-|**page()**|无参数。默认构造，内部 `last=0`，缓存容量为 `MAX`。|
-|**explicit page(const allocator_page& allocator_val)**|`allocator_val` 为页分配器；用于内部 set/free/cache。构造后缓存容量为 `MAX`。|
-|**template<typename...params> pg_data::page_result_src<T> add(params&&...src_new)**|`src_new...` 为元素构造参数；在页尾添加元素。返回元素引用；失败返回 `kernel_error`。|
-|**template<typename...params> pg_data::page_result_src<T> insert_front(pg_data::index_page_order index, params&&...src_new)**|`index` 为插入位置；`src_new...` 为元素构造参数。返回新元素引用。|
-|**pg_data::page_result del(pg_data::index_page_order index)**|`index` 为要删除的逻辑位置。返回成功/错误，并维持元素链。|
-|**constexpr pg_data::page_result_src<T> get(pg_data::index_page_order index) noexcept**|`index` 为逻辑位置。返回元素引用；越界返回错误。|
-|**constexpr pg_data::page_result_const_src<T> get_const(pg_data::index_page_order index) const noexcept**|`index` 为逻辑位置。返回常量元素引用；越界返回错误。|
-|**constexpr pg_data::page_result write(pg_data::index_page_order index, const T& src_new) noexcept**|`index` 为目标位置；`src_new` 为要写入的新元素。返回成功/错误。|
-|**pg_data::page_result cut(page& page_other, pg_data::index_page_order index_begin, pg_data::index_page_order index_end, pg_data::index_page_order index_save_begin)**|`page_other` 为目标页；`index_begin/index_end` 是本页要搬移的区间；`index_save_begin` 是目标页保存起点。失败时尝试回滚。|
-|**constexpr std::size_t get_size() const noexcept**|无参数。返回当前有效元素数量。不抛异常。|
-|**constexpr std::size_t get_size_left() const noexcept**|无参数。返回剩余容量。不抛异常。|
-|**constexpr bool empty() const noexcept**|无参数。返回是否为空。不抛异常。|
-|**void rebuild()**|无参数。调用内部 `tidy_element(true)` 整理空闲位置并重建缓存。|
+|**`page()`**|无参数。默认构造，内部 `last=0`，缓存容量为 `MAX`。|
+|**`explicit page(const allocator_page& allocator_val)`**|`allocator_val` 为页分配器；用于内部 set/free/cache。构造后缓存容量为 `MAX`。|
+|**`template<typename...params> pg_data::page_result_src<type_t> add(params&&...src_new)`**|`src_new...` 为元素构造参数；在页尾添加元素。返回元素引用；失败返回 `kernel_error`。|
+|**`template<typename...params> pg_data::page_result_src<type_t> insert_front(pg_data::index_page_order index, params&&...src_new)`**|在指定逻辑位置之前构造元素并返回新元素引用。|
+|**`insert_back(index, values...)`**|在指定逻辑位置之后构造元素；返回 `pg_data::page_result_src<type_t>`。|
+|**`pg_data::page_result del(pg_data::index_page_order index)`**|`index` 为要删除的逻辑位置。返回成功/错误，并维持元素链。|
+|**`constexpr pg_data::page_result_src<type_t> get(pg_data::index_page_order index) noexcept`**|`index` 为逻辑位置。返回元素引用；越界返回错误。|
+|**`constexpr pg_data::page_result_const_src<type_t> get_const(pg_data::index_page_order index) const noexcept`**|`index` 为逻辑位置。返回常量元素引用；越界返回错误。|
+|**`constexpr pg_data::page_result write(pg_data::index_page_order index, const type_t& src_new) noexcept`**|`index` 为目标位置；`src_new` 为要写入的新元素。返回成功/错误。|
+|**`pg_data::page_result cut(page& page_other, pg_data::index_page_order index_begin, pg_data::index_page_order index_end, pg_data::index_page_order index_save_begin)`**|`page_other` 为目标页；`index_begin/index_end` 是本页要搬移的闭区间；`index_save_begin` 是目标页保存起点。失败时尝试回滚。|
+|**`constexpr std::size_t get_size() const noexcept`**|无参数。返回当前有效元素数量。不抛异常。|
+|**`constexpr std::size_t get_size_left() const noexcept`**|无参数。返回剩余容量。不抛异常。|
+|**`constexpr bool empty() const noexcept`**|无参数。返回是否为空。不抛异常。|
+|**`void rebuild()`**|无参数。调用内部 `tidy_element(true)` 整理空闲位置并重建缓存。|
 
 ### cache_mapping
 
 ```cpp
 template<
-    typename T,
-    typename U,
+    typename type_t,
+    typename other_t,
     std::size_t MAX,
-    typename allocator_cache = std::allocator<U>>
+    typename allocator_cache = std::allocator<other_t>>
 class cache_mapping;
 ```
 
@@ -487,27 +539,29 @@ class cache_mapping;
 
 |接口签名|注释|
 |---|---|
-|**explicit cache_mapping(const allocator_cache& allocator_val, std::size_t size_val)**|`allocator_val` 为分配器；`size_val` 为初始容量。|
-|**explicit cache_mapping(const allocator_cache& allocator_val)**|`allocator_val` 为分配器；初始容量由默认构造决定。|
-|**cmap_data::cache_mapping_result add_set(T cache_order_new, U cache_pos_new)**|`cache_order_new` 是 order 键；`cache_pos_new` 是对应 pos。写入/覆盖映射；order 超限或扩容失败返回错误。|
-|**cmap_data::cache_mapping_result insert_front(T cache_order_insert, U cache_pos_new)**|`cache_order_insert` 是插入位置 order；`cache_pos_new` 是新 pos。在 order 前插入。|
-|**cmap_data::cache_mapping_result insert_back(T cache_order_insert, U cache_pos_new)**|`cache_order_insert` 是插入位置 order；`cache_pos_new` 是新 pos。在 order 后插入。|
-|**constexpr cmap_data::cache_mapping_result_pos<U> get(T index) const noexcept**|`index` 是 order 键。返回对应 pos；越界或无效返回错误。|
-|**constexpr cmap_data::cache_mapping_result_pos<U> get_next(T index) const noexcept**|`index` 是 order 键。返回下一个 order 的 pos。|
-|**constexpr cmap_data::cache_mapping_result_pos<U> get_last(T index) const noexcept**|`index` 是 order 键。返回上一个 order 的 pos。|
-|**constexpr cmap_data::cache_mapping_result_pos<U> get_front() const noexcept**|无参数。返回第一个映射。|
-|**constexpr cmap_data::cache_mapping_result_pos<U> get_back() const noexcept**|无参数。返回最后一个映射。|
-|**cmap_data::cache_mapping_result del(T index)**|`index` 是要删除的 order 键。返回成功/错误。|
-|**void clear() noexcept**|无参数。清空全部映射。不抛异常。|
-|**void swap(cache_mapping& other)**|`other` 为另一个映射表。交换两者状态。|
+|**`explicit cache_mapping(const allocator_cache& allocator_val, std::size_t size_val)`**|`allocator_val` 为分配器；`size_val` 为初始容量。|
+|**`explicit cache_mapping(const allocator_cache& allocator_val)`**|`allocator_val` 为分配器。|
+|**`cache_mapping() / cache_mapping(size_val)`**|使用默认分配器构造；带 `size_val` 的重载预留指定容量。|
+|**`cmap_data::cache_mapping_result reserve(std::size_t size)`**|预留映射容量，失败返回错误。|
+|**`cmap_data::cache_mapping_result add_set(type_t cache_order_new, other_t cache_pos_new)`**|`cache_order_new` 是 order 键；`cache_pos_new` 是对应 pos。写入/覆盖映射；order 超限或扩容失败返回错误。|
+|**`cmap_data::cache_mapping_result insert_front(type_t cache_order_insert, other_t cache_pos_new)`**|`cache_order_insert` 是插入位置 order；`cache_pos_new` 是新 pos。在 order 前插入。|
+|**`cmap_data::cache_mapping_result insert_back(type_t cache_order_insert, other_t cache_pos_new)`**|`cache_order_insert` 是插入位置 order；`cache_pos_new` 是新 pos。在 order 后插入。|
+|**`constexpr cmap_data::cache_mapping_result_pos<other_t> get(type_t index) const noexcept`**|`index` 是 order 键。返回对应 pos；越界或无效返回错误。|
+|**`constexpr cmap_data::cache_mapping_result_pos<other_t> get_next(type_t index) const noexcept`**|`index` 是 order 键。返回下一个 order 的 pos。|
+|**`constexpr cmap_data::cache_mapping_result_pos<other_t> get_last(type_t index) const noexcept`**|`index` 是 order 键。返回上一个 order 的 pos。|
+|**`constexpr cmap_data::cache_mapping_result_pos<other_t> get_front() const noexcept`**|无参数。返回第一个映射。|
+|**`constexpr cmap_data::cache_mapping_result_pos<other_t> get_back() const noexcept`**|无参数。返回最后一个映射。|
+|**`cmap_data::cache_mapping_result del(type_t index)`**|`index` 是要删除的 order 键。返回成功/错误。|
+|**`void clear() noexcept`**|无参数。清空全部映射。不抛异常。|
+|**`void swap(cache_mapping& other)`**|`other` 为另一个映射表。交换两者状态。|
 
 ### cache_prefix_mapping
 
 ```cpp
 template<
-    typename T,
-    typename U,
-    typename allocator_cache = std::allocator<T>>
+    typename type_t,
+    typename other_t,
+    typename allocator_cache = std::allocator<type_t>>
 class cache_prefix_mapping;
 ```
 
@@ -515,25 +569,29 @@ class cache_prefix_mapping;
 
 |类型别名|原类型|注释|
 |---|---|---|
-|**sum_type**|`std::common_type_t<U, std::int64_t>`|前缀和类型|
+|**sum_type**|`std::common_type_t<other_t, std::int64_t>`|前缀和类型|
 |**size_type**|`std::uint64_t`|大小类型|
 |**sum_result**|`cache_prefix_mapping_result_value<sum_type>`|和结果|
-|**locate_result**|`cache_prefix_mapping_result_value<std::pair<T, sum_type>>`|定位结果|
+|**locate_result**|`cache_prefix_mapping_result_value<std::pair<type_t, sum_type>>`|定位结果|
 
 |接口签名|注释|
 |---|---|
-|**cache_prefix_mapping()**|无参数。默认构造，空树、无随机数状态。|
-|**explicit cache_prefix_mapping(const allocator_cache& allocator_val)**|`allocator_val` 为节点/随机数分配器。|
-|**cpmap_data::cache_prefix_mapping_result push_back(const T& key, const U& value)**|`key` 为新节点键；`value` 为节点值。返回成功/错误。|
-|**cpmap_data::cache_prefix_mapping_result insert(size_type pos, const T& key, const U& value)**|`pos` 为插入位置；`key/value` 为新节点内容。返回成功/错误。|
-|**bool erase(size_type pos) noexcept**|`pos` 为删除位置。返回是否删除成功。不抛异常。|
-|**cpmap_data::cache_prefix_mapping_result update(size_type pos, const U& value)**|`pos` 为位置；`value` 为新值。返回成功/错误。|
-|**constexpr bool get(size_type pos, T& out_key, U& out_value) const noexcept**|`pos` 为位置；`out_key` 输出键；`out_value` 输出值。返回是否读取成功。不抛异常。|
-|**constexpr bool empty() const noexcept**|无参数。返回是否为空。不抛异常。|
-|**constexpr size_type size() const noexcept**|无参数。返回节点数量。不抛异常。|
-|**constexpr sum_type total_sum() const noexcept**|无参数。返回全部值的前缀和。不抛异常。|
-|**void clear() noexcept**|无参数。清空树和随机数状态。不抛异常。|
-|**void swap(cache_prefix_mapping& other)**|`other` 为另一个映射；交换树和随机数状态。|
+|**`cache_prefix_mapping()`**|无参数。默认构造，空树、无随机数状态。|
+|**`explicit cache_prefix_mapping(const allocator_cache& allocator_val)`**|`allocator_val` 为节点/随机数分配器。|
+|**`cpmap_data::cache_prefix_mapping_result push_back(const type_t& key, const other_t& value)`**|`key` 为新节点键；`value` 为节点值。返回成功/错误。|
+|**`cpmap_data::cache_prefix_mapping_result insert(size_type pos, const type_t& key, const other_t& value)`**|`pos` 为插入位置；`key/value` 为新节点内容。返回成功/错误。|
+|**`bool erase(size_type pos) noexcept`**|`pos` 为删除位置。返回是否删除成功。不抛异常。|
+|**`cpmap_data::cache_prefix_mapping_result update(size_type pos, const other_t& value)`**|`pos` 为位置；`value` 为新值。返回成功/错误。|
+|**`constexpr bool get(size_type pos, type_t& out_key, other_t& out_value) const noexcept`**|`pos` 为位置；`out_key` 输出键；`out_value` 输出值。返回是否读取成功。不抛异常。|
+|**`constexpr bool empty() const noexcept`**|无参数。返回是否为空。不抛异常。|
+|**`constexpr size_type size() const noexcept`**|无参数。返回节点数量。不抛异常。|
+|**`constexpr sum_type get_total_sum() const noexcept`**|无参数。返回全部值的前缀和。不抛异常。|
+|**`void clear() noexcept`**|无参数。清空树和随机数状态。不抛异常。|
+|**`void swap(cache_prefix_mapping& other)`**|`other` 为另一个映射；交换树和随机数状态。|
+|**`get_prefix_before_pos(pos) const`**|返回位置 `pos` 前的累计值；`pos == size()` 返回总和，超过大小返回错误。|
+|**`locate_by_index(index) const / locate_by_index(index, pos) const`**|按累计值定位，结果包含节点键和该节点的起始前缀和。带 `pos` 的重载同时返回节点逻辑位置。|
+|**`cache_prefix_mapping(const cache_prefix_mapping&) / cache_prefix_mapping(cache_prefix_mapping&&)`**|复制树，或转移树和随机数状态。|
+|**`operator=(const cache_prefix_mapping&) / operator=(cache_prefix_mapping&&)`**|替换映射树。|
 
 ## variable 层
 
@@ -541,8 +599,8 @@ class cache_prefix_mapping;
 
 ```cpp
 template<
-    typename T,
-    typename var_mgr_alloc = std::allocator<T>>
+    typename type_t,
+    typename var_mgr_alloc = std::allocator<type_t>>
 class variable_manager;
 ```
 
@@ -551,7 +609,7 @@ class variable_manager;
 |类型别名|原类型|注释|
 |---|---|---|
 |**allocator_type**|`var_mgr_alloc`|分配器|
-|**value_type**|`T`|变量原始元素类型|
+|**value_type**|`type_t`|变量原始元素类型|
 |**size_type**|`std::size_t`|数量|
 |**index_type**|`var_cont_data::var_index`|变量索引|
 |**index_this_type**|`var_cont_data::var_mgr_index`|资源实例索引|
@@ -562,40 +620,62 @@ class variable_manager;
 
 |接口签名|注释|
 |---|---|
-|**variable_manager()**|无参数。默认构造，使用默认分配器。|
-|**explicit variable_manager(const var_mgr_alloc& alloc_val)**|`alloc_val` 为变量表分配器。|
-|**variable_manager(const variable_manager& other_val)**|`other_val` 为复制源变量表。|
-|**variable_manager(variable_manager&& other_val) noexcept**|`other_val` 为移动源；不抛异常。|
+|**`variable_manager()`**|无参数。默认构造，使用默认分配器。|
+|**`explicit variable_manager(const var_mgr_alloc& alloc_val)`**|`alloc_val` 为变量表分配器。|
+|**`variable_manager(const variable_manager& other_val)`**|`other_val` 为复制源变量表。|
+|**`variable_manager(variable_manager&& other_val) noexcept`**|`other_val` 为移动源；不抛异常。|
 
 #### 成员接口
 
 |接口签名|注释|
 |---|---|
-|**var_data::var_mgr_res add_set(var_cont_data::var_index index, var_cont_data::var_type type, var_cont_data::var_pos pos_write_begin, const std::span<const value_type>& span_write, bool is_increase_ref = true, bool is_dense = false)**|`index` 为变量编号；`type` 为类型标签；`pos_write_begin` 为字节起点；`span_write` 为内容；`is_increase_ref` 控制引用递增；`is_dense` 控制块是否必须连续。变量不存在时创建。|
-|**var_data::var_mgr_res add_set(var_cont_data::var_index index, var_cont_data::var_type type, var_cont_data::var_pos pos_write_begin, var_cont_data::var_read_width width_write_fill, bool is_increase_ref = true, bool is_dense = false)**|同上，但用 `width_write_fill` 指定写入宽度而非 span。|
-|**var_data::var_mgr_res add_set_ex(var_cont_data::var_index index, var_cont_data::var_type type, var_cont_data::var_pos pos_write_begin, const std::span<const value_type>& span_write, bool is_increase_ref, iterator& it_cursor, bool is_dense = false)**|参数含义同 `add_set`，另用 `it_cursor` 作为定位游标。|
-|**var_data::var_mgr_res add_set_ex(var_cont_data::var_index index, var_cont_data::var_type type, var_cont_data::var_pos pos_write_begin, var_cont_data::var_read_width width_write_fill, bool is_increase_ref, iterator& it_cursor, bool is_dense = false)**|同上，用 `width_write_fill` 指定宽度。|
-|**var_data::var_mgr_res_span<value_type> read(var_cont_data::var_index index, var_cont_data::var_pos get_begin, var_cont_data::var_read_width read_width)**|`index` 为变量编号；`get_begin` 为字节起点；`read_width` 为读取宽度。返回内容 span；失败返回错误。|
-|**var_data::var_mgr_res_var_sgl<value_type, var_mgr_alloc> get(var_cont_data::var_index index)**|`index` 为变量编号。返回变量单例；不存在返回错误。|
-|**var_data::var_mgr_res_var_sgl_const<value_type, var_mgr_alloc> get(var_cont_data::var_index index) const**|`index` 为变量编号。返回常量变量单例。|
-|**var_data::var_mgr_res_size<size_type> get_size(var_cont_data::var_index index) const**|`index` 为变量编号。返回变量内容大小；不存在返回错误。|
-|**var_data::var_mgr_res_size<size_type> get_ref(var_cont_data::var_index index) const**|`index` 为变量编号。返回当前 `ref`；不存在返回错误。|
-|**var_data::var_mgr_res del(var_cont_data::var_index index)**|`index` 为变量编号。删除变量；`ref` 归零时真正销毁。|
-|**var_data::var_mgr_res del(var_cont_data::var_index index, var_cont_data::var_pos pos_del_begin, var_cont_data::var_read_width width_del, bool is_del_full_span = false)**|`index` 为变量；`pos_del_begin/width_del` 为删除区间；`is_del_full_span` 为真时若删满整段则连同变量删除。|
-|**var_data::var_mgr_res del_ex(var_cont_data::var_index index, iterator& it_cursor)**|`index` 为变量；`it_cursor` 为定位游标。带游标删除变量。|
-|**var_data::var_mgr_res del_it_ex(iterator it, iterator& it_cursor)**|`it` 为变量迭代器；`it_cursor` 为定位游标。带游标按迭代器删除。|
-|**bool restore_var(var_cont_data::var_index index, var_cont_data::var_type type, var_cont_data::var_ref ref)**|`index` 为变量编号；`type` 为类型；`ref` 为恢复的引用计数。返回是否成功。|
-|**void clear() noexcept**|无参数。清空变量表。不抛异常。|
-|**bool empty() const noexcept**|无参数。返回是否为空。不抛异常。|
-|**iterator begin() noexcept / end() noexcept**|无参数。返回迭代器。|
-|**reverse_iterator rbegin() noexcept / rend() noexcept**|无参数。返回反向迭代器。|
+|**`var_data::var_mgr_res add_set(index_type index, var_cont_data::var_type type, var_cont_data::var_pos pos, std::span<const value_type> source, bool increase = true, bool dense = false)`**|`index` 为变量编号；`type` 为类型标签；`pos` 为起点；`source` 为内容；`increase` 控制引用递增；`dense` 要求连续前缀。变量不存在时创建。|
+|**`var_data::var_mgr_res add_set(var_cont_data::var_index index, var_cont_data::var_type type, var_cont_data::var_pos pos_write_begin, var_cont_data::var_read_width width_write_fill, bool is_increase_ref = true, bool is_dense = false)`**|同上，但用 `width_write_fill` 指定写入宽度而非 span。|
+|**`var_data::var_mgr_res_span<value_type> read(var_cont_data::var_index index, var_cont_data::var_pos get_begin, var_cont_data::var_read_width read_width)`**|`index` 为变量编号；`get_begin` 为字节起点；`read_width` 为读取宽度。返回内容 span；失败返回错误。|
+|**`var_data::var_mgr_res_var_sgl<value_type, var_mgr_alloc> get(var_cont_data::var_index index)`**|`index` 为变量编号。返回变量单例；不存在返回错误。|
+|**`var_data::var_mgr_res_var_sgl_const<value_type, var_mgr_alloc> get(var_cont_data::var_index index) const`**|`index` 为变量编号。返回常量变量单例。|
+|**`var_data::var_mgr_res_size<size_type> get_size(var_cont_data::var_index index) const`**|`index` 为变量编号。返回变量内容大小；不存在返回错误。|
+|**`var_data::var_mgr_res_size<size_type> get_ref(var_cont_data::var_index index) const`**|`index` 为变量编号。返回当前 `ref`；不存在返回错误。|
+|**`var_data::var_mgr_res del(var_cont_data::var_index index)`**|`index` 为变量编号。删除变量；`ref` 归零时真正销毁。|
+|**`var_data::var_mgr_res del(var_cont_data::var_index index, var_cont_data::var_pos pos_del_begin, var_cont_data::var_read_width width_del, bool is_del_full_span = false)`**|`index` 为变量；`pos_del_begin/width_del` 为删除区间；`is_del_full_span` 为真时若删满整段则连同变量删除。|
+|**`bool restore_var(var_cont_data::var_index index, var_cont_data::var_type type, var_cont_data::var_ref ref)`**|`index` 为变量编号；`type` 为类型；`ref` 为恢复的引用计数。返回是否成功。|
+|**`void clear() noexcept`**|无参数。清空变量表。不抛异常。|
+|**`bool empty() const noexcept`**|无参数。返回是否为空。不抛异常。|
+|**`iterator begin() noexcept / end() noexcept`**|无参数。返回迭代器。|
+|**`reverse_iterator rbegin() noexcept / rend() noexcept`**|无参数。返回反向迭代器。|
+
+#### 查询、迭代与维护
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`size() const noexcept`** | `size_type` | 记录数量。 |
+| **`get_ref_total()`** | `引用计数引用` | 返回全部变量记录的累计引用，限定随调用对象传递。 |
+| **`get_it(index) / get_it(index) const`** | `var_mgr_res_var_sgl_it<iterator> / var_mgr_res_var_sgl_it<const_iterator>` | 按记录索引获取正向迭代器。 |
+| **`cbegin() / cend()`** | `const_iterator` | 取得常量正向边界；常量 `begin()` / `end()` 也返回常量迭代器。 |
+| **`crbegin() / crend()`** | `const_reverse_iterator` | 取得常量反向边界。 |
+| **`is_valid(it) / rebind(it)`** | `bool / void` | 检查正向或反向迭代器；`rebind` 只接受正向的可变或常量迭代器引用。 |
+| **`del_it(where)`** | `var_mgr_res` | 按正向的可变或常量迭代器减少记录引用，归零时删除。 |
+| **`shrink_to_fit() / swap(other)`** | `var_mgr_res / void` | 收缩存储或交换表内容。 |
+| **`operator=(other) / operator=(std::move(other))`** | `variable_manager&` | 复制或移动赋值。 |
+| **`add_set(index, type, pos, width, increase, dense, inserted)`** | `var_mgr_res` | 宽度重载额外输出本次是否创建记录。 |
+
+#### 同步接口
+
+`input` 接受只读 span 或宽度。新增记录从一个引用开始，`increase` 控制现有记录的引用递增。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`sync_add_set(index, type, pos, input, cursor, increase = true, dense = false)`** | `var_mgr_res` | 添加或修改变量，维护传入的正向游标。额外传入 `bool& inserted` 的重载输出是否新增记录。 |
+| **`sync_del(index, cursor)`** | `var_mgr_res` | 按索引减少引用，引用归零时删除并同步游标。 |
+| **`sync_del(index, pos, width, cursor, full = false)`** | `var_mgr_res` | 按区间删除内容，按 `full` 决定是否在满足条件时释放整条记录。 |
+| **`sync_del_it(where, cursor)`** | `var_mgr_res` | 按可变或常量正向位置删除并维护游标。 |
 
 ### var_content
 
 ```cpp
 template<
-    typename T,
-    typename var_cont_alloc = std::allocator<T>>
+    typename type_t,
+    typename var_cont_alloc = std::allocator<type_t>>
 class var_content;
 ```
 
@@ -604,21 +684,42 @@ class var_content;
 |类型别名|原类型|注释|
 |---|---|---|
 |**allocator_type**|`var_cont_alloc`|分配器|
-|**value_type**|`T`|元素类型|
+|**value_type**|`type_t`|元素类型|
 |**size_type**|`std::size_t`|位置/大小类型|
 
 |接口签名|注释|
 |---|---|
-|**var_content()**|无参数。空内容构造。|
-|**var_content(size_type size, value_type var_content_val = value_type())**|`size` 为元素数量；`var_content_val` 为每个元素的初始值。|
-|**var_cont_data::var_cont_res_span<value_type> read(var_cont_data::var_pos pos_begin, var_cont_data::var_read_width width)**|`pos_begin` 为字节起点；`width` 为读取宽度。返回区间 span；不存在返回错误。|
-|**var_cont_data::var_cont_res_span<value_type> ensure(var_cont_data::var_pos pos_begin, var_cont_data::var_read_width width)**|`pos_begin` 为字节起点；`width` 为需要保证的宽度。返回可写 span；可能扩展块。|
-|**var_cont_data::var_cont_res ensure_dense(var_cont_data::var_read_width width_new)**|`width_new` 为需要连续的宽度；保证 `[0,width_new)`。返回成功/错误。|
-|**var_cont_data::var_cont_res del(var_cont_data::var_pos pos_begin, var_cont_data::var_read_width width)**|`pos_begin` 为字节起点；`width` 为删除宽度。返回成功/错误。|
-|**var_cont_data::var_cont_res_set<value_type, allocator_type> get()**|无参数。返回块集合的可写引用。|
-|**var_cont_data::var_cont_res_set_const<value_type, allocator_type> get() const**|无参数。返回块集合的常量引用。|
-|**bool empty() const**|无参数。返回是否没有内容。|
-|**bool restore_block(var_cont_data::var_pos pos, std::span<const value_type> data)**|`pos` 为块起点；`data` 为块内容。反序列化恢复一个块；返回是否成功。|
+|**`var_content()`**|无参数。空内容构造。|
+|**`var_content(size_type size, value_type var_content_val = value_type())`**|`size` 为元素数量；`var_content_val` 为每个元素的初始值。|
+|**`var_cont_data::var_cont_res_span<value_type> read(var_cont_data::var_pos pos_begin, var_cont_data::var_read_width width)`**|`pos_begin` 为字节起点；`width` 为读取宽度。返回区间 span；不存在返回错误。|
+|**`var_cont_data::var_cont_res_span<value_type> ensure(var_cont_data::var_pos pos_begin, var_cont_data::var_read_width width)`**|`pos_begin` 为字节起点；`width` 为需要保证的宽度。返回可写 span；可能扩展块。|
+|**`var_cont_data::var_cont_res ensure_dense(var_cont_data::var_read_width width_new)`**|`width_new` 为需要连续的宽度；保证 `[0,width_new)`。返回成功/错误。|
+|**`var_cont_data::var_cont_res del(var_cont_data::var_pos pos_begin, var_cont_data::var_read_width width)`**|`pos_begin` 为字节起点；`width` 为删除宽度。返回成功/错误。|
+|**`var_cont_data::var_cont_res_set<value_type, allocator_type> get()`**|无参数。返回从零开始的单个连续块的可写内容引用；分块内容返回错误。|
+|**`var_cont_data::var_cont_res_set_const<value_type, allocator_type> get() const`**|无参数。返回从零开始的单个连续块的常量内容引用；分块内容返回错误。|
+|**`bool empty() const`**|无参数。返回是否没有记录任何块。|
+|**`bool restore_block(var_cont_data::var_pos pos, std::span<const value_type> data)`**|`pos` 为块起点；`data` 为块内容。反序列化恢复一个块；返回是否成功。|
+| **`size() const`** | 逻辑跨度，取到最后一个块的末尾。 |
+| **`allocated_size() const noexcept`** | 已分配块包含的元素数总和。 |
+| **`capacity() const noexcept`** | 各块内容容量总和。 |
+| **`write(pos, source, dense = false)`** | 从 `pos` 写入内容；开启 `dense` 时保证写入所需的连续前缀。返回 `var_cont_res`。 |
+| **`get_blocks() const noexcept`** | 取得只读块视图。块结构变化后应重取。 |
+| **`shrink_to_fit()`** | 收缩块表和各块容量。返回 `var_cont_res`。 |
+| **`restore_block_create(pos, length)`** | 恢复指定长度非零的块并返回可写 span，失败返回空 span。 |
+| **`restore_block_empty(pos)`** | 在指定位置恢复零长度块标记，返回是否成功。 |
+| **`var_content(allocator) / var_content(other, allocator)`** | 用指定分配器创建空内容，或复制已有内容。 |
+| **`var_content(const var_content&) / var_content(var_content&&) / operator=`** | 复制或移动内容。 |
+
+区间删除后，后续位置前移。零长度块会保留块标记，因此 `size() == 0` 与 `empty()` 含义不同。
+
+#### var_block
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`var_block() / var_block(start, allocator)`** | 构造 | 默认初始化，或指定块起点和内容分配器。 |
+| **`get_start() / get_data()`** | 位置引用 / 内容向量引用 | 读取起点与内容，引用限定随调用对象传递。 |
+| **`get_length() / get_capacity()`** | `size_type` | 返回块的实际元素数与分配容量。 |
+| **`set_start(start) / set_data(std::move(data))`** | `void` | 更新块的起点，或接收新的内容向量。 |
 
 ## command 层
 
@@ -633,34 +734,52 @@ class command_manager;
 |类型别名|原类型|注释|
 |---|---|---|
 |**allocator_type**|`cmd_mgr_alloc`|分配器|
-|**value_type**|`cmd_data::cmd_single<false>`|可变命令类型|
-|**const_value_type**|`cmd_data::cmd_single<true>`|常量命令类型|
+|**value_type**|`cmd_data::cmd_single`|可变命令类型|
 |**command_type**|`value_type`|命令类型别名|
 |**size_type**|`variable_manager<cmd_op_single, cmd_mgr_alloc>::size_type`|大小类型|
 |**index_type**|`cmd_data::cmd_index`|命令索引|
 |**index_this_type**|`cmd_data::cmd_mgr_index`|资源实例索引|
 |**command_define_id_type**|`cmd_data::cmd_type`|命令定义类型|
-|**iterator / const_iterator**|`cmd_mgr_iterator<typename var_mgr_ns::variable_manager<cmd_data::cmd_op_single, cmd_mgr_alloc>::iterator>` / 对应 const 版本|迭代器|
+|**iterator / reverse_iterator**|命令视图迭代器 / std::reverse_iterator<iterator>|分别正向、反向访问命令|
 
 |接口签名|注释|
 |---|---|
-|**command_manager() = default**|无参数。默认构造，使用默认分配器。|
-|**explicit command_manager(const cmd_mgr_alloc& allocator_val)**|`allocator_val` 为命令表分配器。|
-|**cmd_data::cmd_mgr_res add_set(cmd_data::cmd_index index, cmd_data::cmd_type type, cmd_data::cmd_op_index pos_write_begin, const std::span<const cmd_data::cmd_op_single>& span_op_write, bool is_increase_ref = true)**|`index` 为命令编号；`type` 为命令类型；`pos_write_begin` 为操作数起点；`span_op_write` 为操作数内容；`is_increase_ref` 控制引用递增。|
-|**cmd_data::cmd_mgr_res add_set(cmd_data::cmd_index index, cmd_data::cmd_type type, cmd_data::cmd_op_index pos_write_begin, cmd_data::cmd_op_width width_write_fill, bool is_increase_ref = true)**|同上，用 `width_write_fill` 指定填充宽度。|
-|**cmd_data::cmd_mgr_res add_set_ex(cmd_data::cmd_index index, cmd_data::cmd_type type, cmd_data::cmd_op_index pos_write_begin, const std::span<const cmd_data::cmd_op_single>& span_op_write, bool is_increase_ref, iterator& it_cursor)**|参数同 span 版 `add_set`，另用 `it_cursor` 定位。|
-|**cmd_data::cmd_mgr_res add_set_ex(cmd_data::cmd_index index, cmd_data::cmd_type type, cmd_data::cmd_op_index pos_write_begin, cmd_data::cmd_op_width width_write_fill, bool is_increase_ref, iterator& it_cursor)**|参数同宽度版 `add_set`，另用 `it_cursor` 定位。|
-|**cmd_data::cmd_mgr_res_cmd<value_type> get(cmd_data::cmd_index index)**|`index` 为命令编号。返回可变命令视图；不存在返回错误。|
-|**cmd_data::cmd_mgr_res_cmd<const_value_type> get(cmd_data::cmd_index index) const**|`index` 为命令编号。返回常量命令视图。|
-|**cmd_data::cmd_mgr_res_size<size_type> get_ref(cmd_data::cmd_index index) const**|`index` 为命令编号。返回引用计数。|
-|**cmd_data::cmd_mgr_res_size<size_type> get_op_size(cmd_data::cmd_index index) const**|`index` 为命令编号。返回操作数数量。|
-|**cmd_data::cmd_mgr_res_cmd_single_it<iterator> get_it(cmd_data::cmd_index index)**|`index` 为命令编号。返回命令迭代器。|
-|**cmd_data::cmd_mgr_res del(cmd_data::cmd_index index)**|`index` 为命令编号。删除命令。|
-|**cmd_data::cmd_mgr_res del_it(iterator_type&& it)**|`it` 为命令迭代器。按迭代器删除。|
-|**void clear() noexcept**|无参数。清空命令表。不抛异常。|
-|**cmd_data::cmd_mgr_res shrink_to_fit()**|无参数。收缩容量。|
-|**bool empty() const noexcept**|无参数。返回是否为空。不抛异常。|
-|**iterator begin() / end()**|无参数。返回迭代器。|
+|**`command_manager() = default`**|无参数。默认构造，使用默认分配器。|
+|**`explicit command_manager(const allocator_type& allocator)`**|`allocator` 为命令表分配器。|
+|**`cmd_data::cmd_mgr_res add_set(cmd_data::cmd_index index, cmd_data::cmd_type type, cmd_data::cmd_op_index pos_write_begin, std::span<const cmd_data::cmd_op_single> span_op_write, bool is_increase_ref = true)`**|`index` 为命令编号；`type` 为命令类型；`pos_write_begin` 为操作数起点；`span_op_write` 为操作数内容；`is_increase_ref` 控制引用递增。|
+|**`cmd_data::cmd_mgr_res add_set(cmd_data::cmd_index index, cmd_data::cmd_type type, cmd_data::cmd_op_index pos_write_begin, cmd_data::cmd_op_width width_write_fill, bool is_increase_ref = true)`**|同上，用 `width_write_fill` 指定填充宽度。|
+|**`cmd_data::cmd_mgr_res_cmd<value_type> get(cmd_data::cmd_index index)`**|`index` 为命令编号。返回可变命令视图；不存在返回错误。|
+|**`cmd_data::cmd_mgr_res_size<size_type> get_ref(cmd_data::cmd_index index) const`**|`index` 为命令编号。返回引用计数。|
+|**`cmd_data::cmd_mgr_res_size<size_type> get_op_size(cmd_data::cmd_index index) const`**|`index` 为命令编号。返回操作数数量。|
+|**`cmd_data::cmd_mgr_res_cmd_single_it<iterator> get_it(cmd_data::cmd_index index)`**|`index` 为命令编号。返回命令迭代器。|
+|**`cmd_data::cmd_mgr_res del(cmd_data::cmd_index index)`**|`index` 为命令编号。删除命令。|
+|**`del_it(const position_type& position)`**|接受正向或反向迭代器位置。按位置删除命令。|
+|**`void clear() noexcept`**|无参数。清空命令表。不抛异常。|
+|**`cmd_data::cmd_mgr_res shrink_to_fit()`**|无参数。收缩容量。|
+|**`bool empty() const noexcept`**|无参数。返回是否为空。不抛异常。|
+|**`iterator begin() / end()`**|无参数。返回迭代器。|
+
+
+cmd_single 是统一可写视图。get 和命令迭代器通过非 const 管理器取得，const 管理器提供 get_ref、get_op_size 等元信息。反向迭代器使用 std::reverse_iterator。修改 type.get() 直接修改命令类型。移动或替换存储后按绝对索引重新取得视图。
+
+| 同步接口 | 含义 |
+|---|---|
+| sync_add_set(index,type,begin,input,cursor,increase) | 写入命令并同步 iterator |
+| sync_del(index,cursor) / sync_del(index,begin,width,cursor,full) | 删除命令或内容区间 |
+| sync_del_it(position,cursor) | 按位置删除并同步 |
+| sync_clear(cursor) / sync_shrink_to_fit(cursor) | 清空或收缩后更新传入游标 |
+
+#### 命令容器其他接口
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`size() / get_ref_total() const noexcept`** | `size_type` | 分别取得命令记录数量和累计引用数。 |
+| **`rbegin() / rend() noexcept`** | `reverse_iterator` | 取得反向迭代边界。 |
+| **`is_valid(position) / rebind(position)`** | `bool / void` | 检查或重绑正向、反向命令迭代器。 |
+| **`add_set(index, type, begin, width, increase, inserted)`** | `cmd_mgr_res` | 在宽度重载上输出本次是否创建记录。同步的 `sync_add_set` 也有该输出重载。 |
+| **`del(index, begin, width, full = false)`** | `cmd_mgr_res` | 删除命令的操作数区间；满足 `full` 的条件时可释放整条记录。 |
+| **`swap(other) noexcept`** | `void` | 交换命令表。 |
+| **`command_manager(const command_manager&) / command_manager(command_manager&&) / operator=`** | `构造或赋值` | 复制或移动命令表。 |
 
 ## 内核基本语法规则
 
@@ -784,7 +903,7 @@ cmd_type
 |值|含义|解析行为|
 |---|---|---|
 |**var_type**|读取变量类型|定位变量后返回变量类型，不读取内容。|
-|**var_self**|操作数自身|不做变量解引用，指令直接使用 `var_target` 字段。|
+|**var_self**|操作数自身|返回原 operand 的单元素视图。|
 |**var_tgt**|变量目标|不做值解引用，通常用于写回/分配目标。|
 |**var_val**|变量值|按 `begin/width` 读取变量内容，返回内容 span。|
 |**var_ptr**|变量内的指针|从变量 `begin` 处读取 48 字节，按 `var_target` 解码，再解引用到真正的变量。`width` 不参与指针读取。|
@@ -796,10 +915,10 @@ cmd_type
 |值|含义|解析行为|
 |---|---|---|
 |**cmd_type**|读取命令类型|定位命令后返回命令类型，不读取操作数。|
-|**cmd_self**|命令操作数自身|不做命令解引用，指令直接使用 `cmd_target` 字段。|
+|**cmd_self**|命令操作数自身|返回原 operand 的单元素视图。|
 |**cmd_tgt**|命令目标|不做值解引用，通常用于写回/分配目标。|
 |**cmd_val**|命令操作数|按 `begin/width` 读取命令的 `cmd_op_single` 区间。`width` 以操作数个数计。|
-|**cmd_ptr**|变量内的命令指针|从变量 `begin` 处读取 48 字节，按 `cmd_target` 解码，再解引用到真正的命令。`width` 不参与指针读取。|
+|**cmd_ptr**|变量内的命令指针|从变量 `begin` 读取 48 字节并解码。内层 cmd_type/cmd_self/cmd_val 访问命令；cmd_tgt/cmd_ptr 保留槽字节，解码结果在 indirect。`width` 不参与指针读取。|
 |**cmd_del**|删除命令目标|不做值解引用，通常用于删除操作。|
 |**invalid**|无效|解析失败。|
 
@@ -827,30 +946,32 @@ cmd_type
 |`ensure` 才扩容|需要扩大/创建区间时使用 `var_content::ensure` 或 `ensure_dense`。|
 |`var_sgl` 保存 index/type/ref/content|`var_sgl` 是变量单例；`ref` 是引用计数，`content` 是稀疏块。|
 |`var_type` 是用户类型标签|内核只存储/传递 `var_type`，不解释它的业务含义；指令实现自行定义类型编号。|
-|`cmd_type` 是命令定义键|`cmd_type` 用于在命令定义表中查找执行函数，必须与 `add_set_cmd_def` 注册的键一致。|
+|`cmd_type` 是命令定义键|`cmd_type` 用于在命令定义表中查找执行函数，必须与 `register_instruction` 注册的键一致。|
 |`get` 不自动加引用|`variable_manager::get` 只返回变量视图，不增加 `ref`；需要增加引用时走 `add_set`/资源分配路径，不要手动改 `ref`。|
 |`var_val` 读内容|`var_val` 用 `begin/width` 读取变量内容，返回 span。|
 |`var_type` 只读类型|`var_type` 不读取内容，只返回变量类型。|
-|`var_ptr` 是二级变量|变量内容的前 48 字节被当作一个 `var_target`，解码后再访问目标变量。|
+|`var_ptr` 是二级变量|变量内容从 begin 起的 48 字节被当作一个 `var_target`，解码后再访问目标变量。|
 |`var_self`/`var_tgt`/`var_del` 不解引用|指令拿到的是目标元数据，自己决定如何写回或删除。|
 |`ref == 0` 可销毁|引用计数归零后变量才真正从表中移除；不要绕过管理器手动删除。|
 
 ### cmd_sgl 的使用规则
 
+此处沿用原文的 cmd_sgl 记号，当前 C++ 类型是 cmd_data::cmd_single，对外别名为 rule_vm::command_view。
+
 |规则|说明|
 |---|---|
 |`cmd_sgl` 是命令视图|包含 `index`、`type` 引用和 `content` span，不拥有命令存储。|
-|`cmd_sgl.index` 是绝对命令索引|与 `cmd_set_index` 一起构成 `run_ip`；跳转/保存/恢复都不依赖指针。|
-|`cmd_single<true>` 是常量版本|`type` 变为 `reference_wrapper<const cmd_type>`，`content` 变为 `span<const cmd_op_single>`。|
+|`cmd_sgl.index` 是绝对命令索引|与 `cmd_set_index` 一起构成 `instruction_pointer`；跳转/保存/恢复都不依赖指针。|
+|cmd_single 是单一可写类型|type 为 std::reference_wrapper<cmd_type>，content 为 std::span<cmd_op_single>。|
 |`type` 是引用|指向命令管理器中的类型字段；命令删除/重建后失效。|
 |`content` 是操作数视图|指向命令管理器中的 `cmd_op_single` 连续区间；写入/扩容后失效。|
 |`begin/width` 以操作数个数计|`cmd_val` 的 `width` 是 `cmd_op_single` 元素数量，不是字节数。|
 |`cmd_ptr` 指向变量|`cmd_ptr` 从变量内容读取 48 字节 `cmd_target`，再定位命令。|
-|`cmd_type`/`cmd_val` 才解引用命令|`cmd_self`/`cmd_tgt`/`cmd_del` 只返回 `cmd_target` 元数据。|
+|`cmd_type`/`cmd_val` 才解引用命令|`cmd_self`/`cmd_tgt`/`cmd_del` 分别得到原 operand 视图、目标描述符、删除请求。|
 
 ### ip 与绝对索引
 
-`run_ip` 是执行位置的唯一定位方式：
+`instruction_pointer` 保存绝对索引。实际执行位置还维护一个派生命令游标。
 
 ```cpp
 struct act_cmd_ip
@@ -865,18 +986,18 @@ struct act_cmd_ip
 |`cmd_set_index`|`cmd_mgr_index`|命令资源池实例|
 |`index`|`cmd_index`|实例内命令编号|
 
-调用栈保存的是 `run_ip` 序列：
+调用栈保存的是 `instruction_pointer` 序列：
 
 ```text
-stack: [ip_return_1, ip_return_2, ...]
+stack: [ip_call_site_1, ip_call_site_2, ...]
 ```
 
 因此：
 
-- `invoke` 压入的是返回位置，不是函数指针；
-- `resume` 用保存的 `run_ip` 继续；
-- `save/load` 保存 `run_ip`，加载后仍能定位；
-- `hook`/错误回调修改的也是 `run_ip`；
+- 带跳转目标的 `invoke` 将调用点的绝对指令位置入栈；返回时从调用点的后继继续。
+- `resume` 用保存的 `instruction_pointer` 继续；
+- `save/load` 保存 `instruction_pointer`，加载后仍能定位；
+- hook 和错误回调通过 `position.set_ip(ip)` 设置待重定位的指令位置。
 - 命令的绝对索引由 `cmd_set_index + cmd_index` 共同确定，不会因为容器扩容而改变。
 
 ### cmd_op_type
@@ -888,156 +1009,48 @@ stack: [ip_return_1, ip_return_2, ...]
 |**imm**|只接受立即数|
 |**var**|只接受变量目标|
 |**cmd**|只接受命令目标|
-|**both**|接受变量或命令目标|
+|**both**|跳过种类限制，仍检查操作数下标|
 
 ### 从命令到操作数：一次解析的完整过程
 
-可以把一次解析理解成四步：
+1. 执行器按 position 中的绝对 owner/index 取指并查找 handler。
+2. handler 用 call.get_command() 取得命令，检查操作数数量与种类。
+3. call.get_location(i) 构造绝对坐标，call.parse(i) 返回 parsed_operand。批量解析传入坐标数组和 parse_slot 数组。
+4. 按 handle_type 得到内容、类型号、描述符或删除请求。指针模式先读 48 字节目标，再按对应规则访问间接资源。
+5. 运行期使用 call.write 或同步结构接口，变更后重新取得借用视图。
 
-```text
-cmd_sgl（命令视图）
-    ↓ 取 content[op_index]
-cmd_op_single（imm / var / cmd）
-    ↓ handle_type 解码
-op_cont（解析结果）
-    ↓ 投影
-op_span（raw bytes / target / cmd_op / op_del）
-```
+#### parsed_operand 字段
 
-|阶段|输入|门面接口|输出|失败时|
-|---|---|---|---|---|
-|取命令|命令池 / 当前命令|`cmd_info.cmd_sgl`|`cmd_sgl`|命令不存在由调用方处理|
-|解析操作数|`cmd_sgl` + 操作数下标|`get_op_parse` / `get_op_parse_ex`|`span<op_cont>`|返回 `nullopt`，写 `int_info`|
-|投影|`span<op_cont>`|`get_op_cont_span`|`span<op_span>`|返回 `nullopt`，可能抛 `std::bad_alloc`|
-|写回|两个 `op_cont`|`write_op_cont_span`|`bool`|返回 `false`，写 `int_info`|
-
-#### `op_cont` 是什么
-
-`op_cont` 是 `parse_data::op<alloc>` 的别名，表示“解析后的操作数”。
-
-| variant | 包含 | 含义 |
-|---|---|---|
-|`std::monostate`|无|无效操作数|
-|`op_imm`|`op_ow`、可选 `imm_span`|立即数；`self` 时 `imm_span` 为空|
-|`op_var`|`op_ow`、`var_tgt`、可选 `var_info_val`、可选 `var_info_ptr`|变量目标；`var_val`/`var_ptr` 时带解析后的变量信息|
-|`op_cmd`|`op_ow`、`cmd_tgt`、可选 `cmd_info_val`、可选 `cmd_info_ptr`|命令目标；`cmd_val`/`cmd_ptr` 时带解析后的命令信息|
-
-`op` 只保存视图/引用，不拥有变量或命令；`op_ow` 指回原始 `cmd_op_single`。
-
-#### `op_span` 是什么
-
-`op_span` 是 `op_cont` 的“可写投影”：
-
-| variant | 含义 |
+| 字段 | 内容 |
 |---|---|
-|`std::monostate`|无效|
-|`std::span<rule_var_base_t>`|原始字节区间|
-|`std::span<var_cmd_type>`|类型字段区间|
-|`std::span<var_target>`|变量目标区间|
-|`std::span<cmd_target>`|命令目标区间|
-|`std::span<cmd_op_single>`|操作数区间|
-|`op_del`|删除目标|
-
-`write_op_cont_span` 接收的是 `op_cont`，不是 `op_span`；它会在内部先投影，再写回。因此常规写法不需要手动调用 `get_op_cont_span`。
+| source | 原始 operand 的引用 |
+| access | 字节、类型号、目标描述符、完整 operand 的 span，或 erase_target |
+| pointer_slot | 指针模式保存描述符的原始变量字节视图 |
+| indirect | 按值保存的解码目标 |
 
 #### 一次解析示例
 
-```cpp
-// 取当前命令的第 0、1 个操作数
-auto ops_res = kit.get_op_parse(param, {0, 1}, false, false);
+mov 的目标为变量，源为 qword 立即数。call.parse_operands 接收两个坐标和两个 parse_slot，成功后得到目标变量与立即数字节视图，将两个槽交给 call.write。完整代码见 [demo_manual.cpp](example/demo_manual.cpp)。
 
-if (ops_res.has_value() == false)
-    return; // 失败原因在 param.get_int_info_save()
+分配式批量解析另外接收 preparation_slot。先快照全部描述符，再分配，最后按绝对坐标重新解析。这样，某项分配导致 owner 搬迁时，后续项不会沿用旧命令的 content span。
 
-const std::span<rule_kit::rule_kit_context<
-    alloc_t, app_state>::op_cont>& ops = ops_res->get();
+### write 的规则
 
-// 可选：查看投影结果，便于调试
-auto spans_res = kit.get_op_cont_span(ops);
-
-if (spans_res.has_value() == false)
-    return;
-
-// 写回：ops[0] 是目标，ops[1] 是源
-if (kit.write_op_cont_span(param, ops[0], ops[1]) == false)
-    return; // 失败原因在 param.get_int_info_save()
-```
-
-### write_op_cont_span 的规则
-
-`write_op_cont_span` 是门面唯一直接暴露的“操作数写回”入口（`add_set_*` 是存储写入，不是 op 写回）：
-
-```cpp
-bool write_op_cont_span(
-    cmd_invoke_proxy_param& proxy_param,
-    op_cont& write_tgt,
-    op_cont& write_src);
-```
-
-它等价于把 `write_tgt` 和 `write_src` 交给 `rule_write::write_op_span`，内部流程为：
-
-```text
-write_tgt / write_src
-        ↓ get_op_parse_span_mul
-op_span tgt / op_span src
-        ↓ 类型/大小匹配
-memmove 或 transform 编码/解码
-        ↓
-写入目标
-```
-
-#### 目标/源组合矩阵
-
-|目标类型|源类型|行为|
+| 目标 | 源 | 操作 |
 |---|---|---|
-|同类型|同类型|按目标长度做字节拷贝；源长度不足则失败|
-|`rule_var_base_t`（raw bytes）|`imm_target` / `var_target` / `cmd_target` / `cmd_op_single` / `var_cmd_type`|先把源编码成 raw，再写入目标；源尾部多余部分忽略|
-|`imm_target` / `var_target` / `cmd_target` / `cmd_op_single` / `var_cmd_type`|`rule_var_base_t`（raw bytes）|先把 raw 解码成目标，再写入目标；目标尾部多余部分保留|
-|`op_del`|任意|执行删除目标，不使用源|
-|`std::monostate`|任意|失败，写 `write_tgt_src_t_no_match`|
-|任意|`op_del` / `std::monostate`|失败，写 `write_tgt_src_t_no_match`|
-|两个空 span|两个空 span|成功，不写任何内容|
-|类型不同且都不是 raw|类型不同且都不是 raw|失败，写 `write_tgt_src_t_no_match`|
+| 同类型 span | 同类型 span | 复制 |
+| 字节 span | 可编码类型的 span | transform 编码 |
+| 可解码类型的 span | 字节 span | transform 解码 |
+| 不同类型化 span | 另一种类型 | 返回 type_mismatch |
+| erase_target | 删除分支不访问源 | 归一化释放请求 |
 
-#### 写回的顺序与失败语义
+先决定 copy、encode 或 decode，再检查类型、长度、溢出和 scratch。重叠复制保留正确方向，重叠转换需要调用方提供独立 scratch。纯转换校验失败时目标不变。write_report 记录是否执行删除，以及写入计划。
 
-- 先做投影；投影失败返回 `false`，写 `write_get_span_error`。
-- raw → typed 或 typed → raw 时，会先对所有元素做一次预检查；预检查失败不会写入目标。
-- 预检查通过后，再正式编码/解码写入。
-- 同类型/raw 对 raw 使用 `memmove`，可直接覆盖重叠区间。
-- 源比目标长时，只写目标能容纳的部分，不报错。
-- 目标比源长时：
-  - 同类型：源不足，失败；
-  - raw ↔ typed：只写 `min` 个元素，目标剩余部分不变。
-- 目标为 `op_del` 时走删除路径，源被忽略。
+#### 删除和批量写回
 
-#### 删除规则
+var_del、cmd_del 在解析时生成请求。write/erase 转交资源释放层。命令宽度为零时按整记录处理，非零时按操作数区间处理。执行中通过 call.erase 或 sync_erase 维护位置。
 
-删除不是“写零”，而是 `dealloc`：
-
-|目标|内部处理|
-|---|---|
-|`var_target`|把 `handle_type` 改成 `var_val`，调用 `dealloc_rc`|
-|`cmd_target`，`width == 0`|把 `handle_type` 改成 `cmd_tgt`，调用 `dealloc_rc`|
-|`cmd_target`，`width != 0`|把 `handle_type` 改成 `cmd_val`，调用 `dealloc_rc`|
-
-删除失败可能已经发生部分清理，不能假设完全未变。
-
-#### 批量写回
-
-内核内部还有 `write_op_span_mul`：
-
-```cpp
-bool write_op_span_mul(
-    rule_int_info&,
-    rule_cmd_act_param<alloc, outer>&,
-    const std::initializer_list<write_op_set<alloc>>&);
-```
-
-- 按顺序逐对调用 `write_op_span`；
-- 遇到第一个失败立即返回 `false`；
-- **不提供整批回滚**：前面的写回已经生效；
-- 门面当前只暴露单个 `write_op_cont_span`，批量入口在 rule 层。
+write_mul 接收目标和源的坐标对，按顺序重新定位每一项。删除分支只需目标。首个失败终止批次，先前成功项保留，资源写入诊断可携带失败项下标。
 
 ### 操作数组合语义
 
@@ -1055,14 +1068,14 @@ bool write_op_span_mul(
 |`imm + self`|把“操作数自身”作为目标，而不是它的数据|不读取 `data`|
 |`var_tgt + var_val`|一个目标用于写回，一个目标用于读取|两者都指向变量；`var_val` 按 `begin/width` 读字节|
 |`var_type`|读取变量类型，不读内容|变量必须存在|
-|`var_self`|让指令直接拿到 `var_target` 元数据|不做变量解引用|
-|`var_ptr`|变量 → 另一个变量|变量内容前 48 字节必须是 `var_target` 的 raw 编码|
+|`var_self`|让指令拿到当前 operand|不做变量解引用|
+|`var_ptr`|变量 → 另一个变量|从 begin 起的 48 字节必须是 `var_target` 的 raw 编码|
 |`cmd_type + cmd_val`|先取命令类型，再读取命令操作数|`cmd_val` 的 `width` 是操作数个数|
-|`cmd_self`|让指令直接拿到 `cmd_target` 元数据|不做命令解引用|
-|`cmd_ptr`|变量 → 命令|变量内容前 48 字节必须是 `cmd_target` 的 raw 编码|
+|`cmd_self`|让指令拿到当前 operand|不做命令解引用|
+|`cmd_ptr`|变量 → 命令|从 begin 起的 48 字节必须是 `cmd_target` 的 raw 编码|
 |`var_del + cmd_del`|删除变量/命令目标|不做值解引用，由写回/删除路径处理|
-|`cmd_val + var_val`|读取命令操作数中的变量操作数|需要先 `get_op_parse`，再按内层 `handle_type` 解析|
-|`cmd_ptr + var_ptr`|二级间接寻址|两段 48 字节目标都需正确编码|
+|`cmd_val + var_val`|读取命令操作数中的变量操作数|先取得命令操作数，再显式解析选中的描述符|
+|间接目标链|由宿主决定是否继续解引用|一次解析不自动追踪整条链|
 
 这些组合的核心思想是：
 
@@ -1076,18 +1089,18 @@ bool write_op_span_mul(
 自修改不是单独的 API，而是几个基础能力的组合：
 
 1. **拿到当前命令**
-   - `rule_kit_cmd_param::cmd_info::cmd_sgl` 提供当前 `cmd_sgl`；
+   - `call.get_command()` 提供当前 `cmd_sgl`；
    - `cmd_sgl.content` 是当前命令的操作数视图。
 
 2. **解析操作数**
-   - `get_op_parse` 把 `cmd_op_single` 解析成 `op_cont`；
+   - `call.parse` 把 operand 解析为 parsed_operand；
    - `var_val` / `cmd_val` 可以读取要修改的目标内容；
    - `var_tgt` / `cmd_tgt` 可以拿到写回目标。
 
 3. **写回数据**
-   - `write_op_cont_span` 写已有变量/命令目标；
-   - 运行期新建/扩容变量、命令用 `alloc` / `dealloc`；
-   - `add_set_var_set` / `add_set_cmd_set` 是装载期写入接口，运行期不使用。
+   - `call.write` 写已有变量/命令目标；
+   - 运行期新建/扩容变量、命令用 `call.allocate` / `call.release`；
+   - `add_variable` / `add_command` 是装载期写入接口，运行期不使用。
 
 4. **改变后续执行**
    - 写变量可以改变后续 `var_val` 读到的内容；
@@ -1115,7 +1128,7 @@ bool write_op_span_mul(
 → 后续取指执行新指令
 ```
 
-注意：改写当前命令后，旧的 `cmd_sgl` 副本、`content` span 和已解析的 `op_cont` 仍可能失效。通过 `alloc` / `dealloc` / `write_op_cont_span` / `get_op_parse` 修改后，`param.get_cmd_info().get_cmd_sgl()` 会自动刷新；但已经保存的副本不会更新。运行期不要调用 `add_set_cmd_set` / `add_set_var_set`。
+旧的命令视图和解析视图可能因修改失效。同步操作更新外部 position，重新调用 call.get_command() 按当前执行身份取得视图；已删记录会报告不存在。
 
 ### 指令自动生成
 
@@ -1125,7 +1138,7 @@ bool write_op_span_mul(
 imm_target / var_target / cmd_target
         ↓ transform
 raw bytes
-        ↓ 装载期 add_set_* / 运行期 alloc + dealloc
+        ↓ 装载期 add_variable / add_command / 运行期 allocate + release
 变量内容 / 命令内容
         ↓ cmd_ptr / cmd_val
 下一次解析或执行
@@ -1136,14 +1149,14 @@ raw bytes
 |层级|数据|生成方式|
 |---|---|---|
 |操作数|`cmd_op_single`|用 `imm_target` / `var_target` / `cmd_target` 构造|
-|raw 操作数|56 字节|`trans_tgt_to_raw<cmd_op_single>`|
-|命令|`cmd_sgl`|装载期 `add_set_cmd_set`；运行期 `alloc` / `dealloc`|
+|raw 操作数|56 字节|`rule_vm::transform::encode`|
+|命令|`cmd_sgl`|装载期 `add_command`；运行期 `allocate` / `release`|
 |变量中的指令指针|48 字节|把 `cmd_target`/`var_target` 编码后写入变量|
-|执行入口|`run_ip`|`run` / `resume` 指定从哪条命令开始|
+|执行入口|`instruction_pointer`|`run` / `resume` 指定从哪条命令开始|
 
 这带来两个能力：
 
-- **规则生成规则**：handler 在运行期用 `alloc` / `dealloc` 构造新命令或扩容操作数，后续执行新命令；
+- **规则生成规则**：handler 在运行期用 `call.allocate` 和同步写入构造新命令或扩容操作数，后续执行新命令；
 - **规则生成数据**：handler 可以构造新的变量内容或 raw 目标，写入变量池，供后续 `var_val`/`var_ptr` 使用。
 
 生成出来的命令仍然是普通命令：它的 `cmd_type` 必须能在命令定义表中找到 handler，否则执行时会按“命令定义不存在”结束。
@@ -1187,10 +1200,10 @@ constexpr std::endian RAW_BYTES_ORDER = std::endian::big;
 
 |接口|方向|规则|
 |---|---|---|
-|**trans_tgt_to_raw**|目标 → raw|要求输出 span 足够大；按固定布局写入；imm 复制 8 字节 data，var/cmd 写六个大端字段。|
-|**trans_raw_to_tgt**|raw → 目标|要求输入 span 足够大；校验 `handle_type`/`imm_type` 范围；按固定布局读取。|
-|**trans_tgt_to_raw<cmd_op_single>**|操作数 → raw|先写 tag，再写对应目标；总大小 56 字节。|
-|**trans_raw_to_tgt<cmd_op_single>**|raw → 操作数|先读 tag，再按 tag 解码 imm/var/cmd。|
+|**rule_vm::transform::encode**|目标 → raw|要求输出 span 足够大；按固定布局写入；imm 复制 8 字节 data，var/cmd 写六个大端字段。|
+|**rule_vm::transform::decode**|raw → 目标|要求输入 span 足够大；校验 `handle_type`/`imm_type` 范围；按固定布局读取。|
+|**rule_vm::transform::encode<cmd_op_single>**|操作数 → raw|先写 tag，再写对应目标；总大小 56 字节。|
+|**rule_vm::transform::decode<cmd_op_single>**|raw → 操作数|先读 tag，再按 tag 解码 imm/var/cmd。|
 
 `transform` 不做以下事情：
 
@@ -1204,48 +1217,39 @@ constexpr std::endian RAW_BYTES_ORDER = std::endian::big;
 
 ### 使用顺序
 
-下面示例是**装载期**写入；运行期不能直接调用 `add_set_var_set` / `add_set_cmd_set`。
+在装载期，先编码一个指向变量 1 的描述符，再把编码写到变量 0 的指针槽。以 var_ptr 访问变量 0 的指令会根据这段描述符读出变量 1。
 
-```cpp
-// 1. 构造目标
-cmd_data::var_target tgt;
-tgt.set_handle_type(cmd_data::op_var_type::var_val);
-tgt.set_ownership(0);
-tgt.set_index(0);
-tgt.set_type(1);
-tgt.set_begin(0);
-tgt.set_width(8);
+~~~cpp
+std::monostate user;
+rule_vm::rule_kit<> kit(user);
+rule_vm::variable_target target(rule_vm::variable_mode::var_val, 0, 1, 0, 0, 8);
+std::array<std::byte, cmd_data::RAW_BYTES_SIZE_VAR_TARGET> raw{};
+const std::array<std::byte, 8> data{};
 
-// 2. 编码为 raw
-std::array<rule_kit::rule_kit_var_base, 48> raw{};
-kit.trans_tgt_to_raw(param, tgt, std::span(raw));
+if (!rule_vm::codec::encode(target, raw))
+    return 1;
 
-// 3. 装载期写入变量
-kit.add_set_var_set(0, 0, 1, 0, std::span(raw));
+if (!kit.add_variable(0, 0, 0, 0, raw) || !kit.add_variable(0, 1, 0, 0, data))
+    return 1;
+~~~
 
-// 4. 需要时再解析
-auto info = kit.get_var_cont_info(param, 0, 0, 0, 8);
-```
-
-运行期修改变量/命令应通过 `get_op_parse` 取得写回目标，再使用 `write_op_cont_span`；扩容使用 `alloc`。
-
-注意：第 3 步写入的是“变量内容”，第 2 步写入的是“目标本身的 raw 编码”；两者不要混淆。
+raw 编码的是目标描述符，data 才是被读变量本身的内容。开始执行之后，修改容器结构应通过同步接口。
 
 ## resource 层
 
 ### resource
 
 ```cpp
-template<typename T>
+template<typename type_t>
 class resource;
 ```
 
 |类型别名|原类型|注释|
 |---|---|---|
-|**allocator_type**|`T::allocator_type`|分配器|
+|**allocator_type**|`type_t::allocator_type`|分配器|
 |**unexpected_error_type**|`kernel_error`|错误类型|
-|**value_type**|`rc_data::rc_sgl<T>`|资源单例|
-|**resource_type**|`T`|资源内容类型|
+|**value_type**|`rc_data::rc_sgl<type_t>`|资源单例|
+|**resource_type**|`type_t`|资源内容类型|
 |**index_type**|`resource_type::index_this_type`|资源实例索引|
 |**index_this_type**|`rc_data::rc_index`|资源索引|
 |**size_type**|`std::size_t`|大小类型|
@@ -1253,27 +1257,33 @@ class resource;
 
 |接口签名|注释|
 |---|---|
-|**resource() = default**|无参数。默认构造，使用默认分配器。|
-|**explicit resource(const allocator_type& allocator_val)**|`allocator_val` 为资源表分配器。|
-|**resource(const resource& other_val)**|`other_val` 为复制源。|
-|**resource(resource&& other_val)**|`other_val` 为移动源。|
+|**`resource() = default`**|无参数。默认构造，使用默认分配器。|
+|**`explicit resource(const allocator_type& allocator_val)`**|`allocator_val` 为资源表分配器。|
+|**`resource(const resource& other_val)`**|`other_val` 为复制源。|
+|**`resource(resource&& other_val)`**|`other_val` 为移动源。|
 
 |接口签名|注释|
 |---|---|
-|**rc_data::rc_res_inst_ref<value_type> add(index_type index_new, bool is_increase_ref = true)**|`index_new` 为资源实例编号；`is_increase_ref` 为真时增加引用。返回资源引用。|
-|**rc_data::rc_res_inst_ref<value_type> add(index_type index_new, bool is_increase_ref, bool& is_created)**|同上；`is_created` 输出是否新建。|
-|**template<typename cursor_t> rc_data::rc_res_inst_ref<value_type> add_ex(index_type index_new, bool is_increase_ref, index_type cursor_owner, cursor_t& it_cursor)**|`index_new` 为资源编号；`is_increase_ref` 控制引用；`cursor_owner` 为游标所属资源；`it_cursor` 为定位游标。|
-|**template<typename cursor_t> rc_data::rc_res_inst_ref<value_type> add_ex(index_type index_new, bool is_increase_ref, index_type cursor_owner, cursor_t& it_cursor, bool& is_created)**|同上；`is_created` 输出是否新建。|
-|**rc_data::rc_res_inst_ref<value_type> get(index_type index)**|`index` 为资源实例编号。返回可变资源引用；不存在返回错误。|
-|**rc_data::rc_res_inst_ref_const<value_type> get(index_type index) const**|`index` 为资源编号。返回常量资源引用。|
-|**rc_data::rc_res destroy(index_type index)**|`index` 为资源编号。销毁资源；返回成功/错误。|
-|**template<typename cursor_t> rc_data::rc_res destroy_ex(index_type index, index_type cursor_owner, cursor_t& it_cursor)**|`index` 为资源编号；`cursor_owner` 为游标所属资源；`it_cursor` 为定位游标。|
-|**template<typename iterator_type> rc_data::rc_res destroy_it(iterator_type&& it)**|`it` 为资源迭代器。按迭代器销毁。|
-|**void clear()**|无参数。清空全部资源。|
-|**rc_data::rc_res shrink_to_fit()**|无参数。收缩容量。|
-|**void swap(resource& other_val) noexcept**|`other_val` 为另一个资源表。交换状态；不抛异常。|
-|**bool empty() const noexcept**|无参数。返回是否为空。不抛异常。|
-|**iterator begin() / end()**|无参数。返回迭代器。|
+|**`rc_data::rc_res_inst_ref<value_type> add(index_type index_new, bool is_increase_ref = true)`**|`index_new` 为资源实例编号；`is_increase_ref` 为真时增加引用。返回资源引用。|
+|**`rc_data::rc_res_inst_ref<value_type> add(index_type index_new, bool is_increase_ref, bool& is_created)`**|同上；`is_created` 输出是否新建。|
+|**`template<typename cursor_type> rc_data::rc_res_inst_ref<value_type> sync_add(index_type index_new, bool is_increase_ref, index_type cursor_owner, cursor_type& it_cursor)`**|`index_new` 为资源编号；`is_increase_ref` 控制引用；`cursor_owner` 为游标所属资源；`it_cursor` 为定位游标。|
+|**`template<typename cursor_type> rc_data::rc_res_inst_ref<value_type> sync_add(index_type index_new, bool is_increase_ref, index_type cursor_owner, cursor_type& it_cursor, bool& is_created)`**|同上；`is_created` 输出是否新建。|
+|**`rc_data::rc_res_inst_ref<value_type> get(index_type index)`**|`index` 为资源实例编号。返回可变资源引用；不存在返回错误。|
+|**`rc_data::rc_res_inst_ref_const<value_type> get(index_type index) const`**|`index` 为资源编号。返回常量资源引用。|
+|**`rc_data::rc_res destroy(index_type index)`**|`index` 为资源编号。销毁资源；返回成功/错误。|
+|**`template<typename cursor_type> rc_data::rc_res sync_destroy(index_type index, index_type cursor_owner, cursor_type& it_cursor)`**|`index` 为资源编号；`cursor_owner` 为游标所属资源；`it_cursor` 为定位游标。|
+|**`template<typename iterator_type> rc_data::rc_res destroy_it(iterator_type&& it)`**|`it` 为资源迭代器。按迭代器销毁。|
+|**`void clear() noexcept`**|无参数。清空全部资源。|
+|**`rc_data::rc_res shrink_to_fit()`**|无参数。收缩容量。|
+|**`void swap(resource& other_val) noexcept`**|`other_val` 为另一个资源表。交换状态；不抛异常。|
+|**`bool empty() const noexcept`**|无参数。返回是否为空。不抛异常。|
+|**`iterator begin() / end()`**|无参数。返回迭代器。|
+|**`size() const noexcept`**|返回资源记录数量。|
+|**`cbegin() / cend()`**|返回常量正向边界；常量 `begin()` / `end()` 也返回常量迭代器。|
+|**`rbegin() / rend()`**|返回可变反向迭代边界。|
+|**`crbegin() / crend()`**|返回常量反向迭代边界。|
+|**`is_valid(it) const noexcept`**|检查正向或反向迭代器是否属于本资源容器且有效。|
+|**`operator=(other) / operator=(std::move(other))`**|复制或移动赋值。|
 
 `rc_sgl` 保存 `index`、`ref`、`content`；`content` 是变量或命令管理器。
 
@@ -1299,7 +1309,7 @@ class actuator;
 
 |成员|类型|注释|
 |---|---|---|
-|**data_outer**|`outer*`|组合回调上下文指针；由 `rule` 传入。|
+|**data_outer**|`outer*`|组合回调上下文指针；由 `rule_kit` 构造时传入。|
 |**cmd_actuate_set**|`std::reference_wrapper<rc_cmd>`|命令资源池引用；不拥有资源。|
 |**stack**|`std::reference_wrapper<stk_t>`|调用栈引用。|
 |**cmd_define_set**|`std::reference_wrapper<cmd_def_set_t>`|命令定义表引用。|
@@ -1309,10 +1319,25 @@ class actuator;
 
 |接口签名|注释|
 |---|---|
-|**actuator() = delete**|无参数。禁止默认构造；必须绑定命令池、栈、定义表和回调。|
-|**explicit actuator(rc_cmd& cmd_actuate_set_v, stk_t& stack_v, cmd_def_set_t& cmd_define_set_v, cb_t& call_back_set_v, outer\* data_outer_v)**|`cmd_actuate_set_v` 为命令资源池；`stack_v` 为调用栈；`cmd_define_set_v` 为命令定义表；`call_back_set_v` 为回调集合；`data_outer_v` 为组合 `outer` 指针。|
-|**void set(rc_cmd& rc_cmd_v, stk_t& stack_v, cmd_def_set_t& cmd_define_set_v, cb_t& call_back_set_v, outer\* data_outer_v)**|五个形参含义同上；重新绑定引用，用于 `copy_to`。|
-|**void run(const act_data::act_cmd_ip<rc_cmd>& ip_begin, bool is_clear_stack = true)**|`ip_begin` 为起始 ip；`is_clear_stack=true` 先清空调用栈，`false` 保留当前栈。返回 `void`；执行错误通过回调 `is_end` 传递，不捕获异常。|
+|**`actuator() = delete`**|无参数。禁止默认构造；必须绑定命令池、栈、定义表和回调。|
+|**`explicit actuator(rc_cmd& cmd_actuate_set_v, stk_t& stack_v, cmd_def_set_t& cmd_define_set_v, cb_t& call_back_set_v, outer* data_outer_v)`**|`cmd_actuate_set_v` 为命令资源池；`stack_v` 为调用栈；`cmd_define_set_v` 为命令定义表；`call_back_set_v` 为回调集合；`data_outer_v` 为组合 `outer` 指针。|
+|**`void set(rc_cmd& rc_cmd_v, stk_t& stack_v, cmd_def_set_t& cmd_define_set_v, cb_t& call_back_set_v, outer* data_outer_v)`**|五个形参含义同上；转发至 `rebind`。|
+|**`rebind(commands, stack, definitions, callbacks, outer) noexcept`**|更新执行器所借用的命令池、栈、定义表、回调集合和宿主指针。门面移动后用它绑定本实例的成员。|
+|**`void run(const ip_t& ip_begin, bool is_clear_stack = true)`**|`ip_begin` 为起始 ip；`is_clear_stack=true` 先清空调用栈，`false` 保留当前栈。返回 `void`；执行错误通过回调 `is_end` 传递，不捕获异常。|
+
+执行位置由调用方持有。门面各次入口复用其执行器成员。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`begin(position, ip, clear_stack, ended)`** | `void` | 初始化执行位置并返回结束标志。底层顺序为 `clear_stack` 在 `ended` 之前。 |
+| **`step(position, ended)`** | `void` | 推进一个执行步骤，更新位置和结束标志。 |
+| **`run(position, ip, clear_stack = true)`** | `void` | 从绝对位置开始执行，将结果位置保存在调用方对象中。 |
+| **`resume(position)`** | `void` | 从所给位置继续执行，保留调用栈。 |
+| **`set_rc_cmd(commands) / set_cmd_define_set(definitions) / set_call_back_set(callbacks)`** | `void` | 分别重绑命令资源、定义表和回调集合。 |
+| **`set_stack(stack) / set_data_outer(outer)`** | `void` | 重绑调用栈或宿主指针。 |
+| **`get_rc_command() / get_command_define_set() / get_call_back_set()`** | `引用` | 访问绑定的命令资源、指令定义和回调集合，保留调用对象的限定。 |
+| **`get_run_stack_current() / get_data_outer()`** | `引用` | 访问绑定的调用栈或保存的宿主指针。 |
+| **`actuator(const actuator&) / operator=(const actuator&)`** | `构造或赋值` | 复制已有绑定，资源仍由调用方持有。 |
 
 执行流程：
 
@@ -1321,17 +1346,17 @@ flowchart TD
     A[run ip] --> B[读 cmd_set]
     B --> C[取 command iterator]
     C --> D{cmd_def_set 命中?}
-    D -->|否| E[is_end = true]
+    D -->|否| E[报告执行错误]
     D -->|是| F[构造 act_run_param]
     F --> G[hook]
     G -->|exit| H[结束]
     G -->|ip_change| A
-    G -->|pass| I[调用 cmd_def]
+    G -->|pass| I[重新确认位置与定义后调用 cmd_def]
     I --> J[act_run_int]
     J -->|next| K[推进 ip]
     J -->|invoke| L[压栈跳转]
     J -->|invoke_end| M[弹栈]
-    J -->|error| N[结束]
+    J -->|error| N[由中断回调决定]
     J -->|exit| H
 ```
 
@@ -1366,1119 +1391,486 @@ invalid_ip_update
 invalid_cmd_type
 ```
 
+### 执行位置与指令指针
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`instruction_pointer() / instruction_pointer(owner, index)`**（底层 `act_cmd_ip`） | `构造` | 保存命令资源索引和该资源内的绝对指令索引。 |
+| **`get_cmd_set_index() / get_index()`** | `索引引用` | 读取指令指针的资源索引和命令索引。 |
+| **`set_cmd_set_index(owner) / set_index(index)`** | `void` | 修改指令指针的对应索引字段。 |
+| **`execution_position() / execution_position(command_set)`**（底层 `act_position`） | `构造` | 建立外部执行位置；带参构造绑定指定命令管理器。 |
+| **`get_ip() / get_cmd_it() / get_cmd_set_ptr()`** | `指令指针引用 / 游标引用 / 管理器指针` | 分别取得绝对指令位置、派生游标和当前命令管理器。 |
+| **`set_ip(ip) / is_dirty()`** | `void / bool` | 设置待重定位的绝对位置，或检查是否等待重新定位。 |
+| **`set_cmd_set(command_set)`** | `void` | 接受命令管理器引用或指针，改变绑定。 |
+| **`set_cmd_it(iterator) / settle_cmd_it(ip, iterator)`** | `void` | 更新低层命令游标并清除待定位标记。在同步代码已知游标时使用。 |
+| **`refresh_index()`** | `void` | 从有效游标刷新绝对指令中的命令索引。 |
+
 ## rule 层
 
 ### 完整签名
 
-```cpp
-template<
-    typename alloc_rule = std::allocator<int>,
-    typename user_outer = std::monostate>
-class rule;
-```
+~~~cpp
+namespace rule_vm
+{
+    template<typename allocator_t = std::allocator<std::byte>>
+    class rule;
+}
+~~~
 
-### 类型成员
+rule 拥有 allocator、变量池、命令池和调用栈，供未执行程序的构造、查询、解析和修改，也作为 rule_kit 基类。其类型成员包括 allocator_type、variables_type、commands_type、stack_type、ip_type、position_type，均以 storage_types<allocator_t> 的分配器重绑定为基础。
 
-|类型别名|原类型|注释|
+### 构造、存储访问与查询
+
+| 接口签名 | 参数与行为 |
+|---|---|
+| **`explicit rule(const allocator_type& allocator = {})`** | 使用给定分配器构建空状态，省略时使用默认分配器。 |
+| **`get_allocator() const noexcept → const allocator_type&`** | 返回当前分配器的常量引用。 |
+| **`get_variables() / get_commands()`** | 返回变量池或命令池引用。常量对象返回常量引用。 |
+| **`get_stack()`** | 返回调用栈容器引用，常量对象返回常量引用。 |
+| **`get_stack_view()`** | 按值返回 `std::span<ip_type>`，常量重载返回 `std::span<const ip_type>`。视图借用栈存储。 |
+| **`get_command(owner, index)`** | 取得指定命令的绝对索引、类型引用及可写操作数视图。 |
+| **`get_variable(owner, index, begin, width)`** | 读取指定字节区间，同时返回记录身份、类型引用及引用计数快照。 |
+
+直接复制、移动构造及 `operator=` 均禁用。实例之间使用 `copy_from`、`copy_to`、`move_from` 和 `move_to` 转移状态。
+
+### 静态构建
+
+| 接口 | 返回类型 | 参数与行为 |
 |---|---|---|
-|**kit_t**|`rule_kit<alloc_rule, user_outer>`|对应门面|
-|**outer_t**|`rule_kit_outer<kit_t, user_outer>`|组合 outer|
-|**alloc_traits**|`std::allocator_traits<alloc_rule>`|分配器 traits|
-|**alloc_var / alloc_cmd / alloc_stk**|按值类型 rebind 的分配器|变量/命令/栈分配器|
-|**var_mgr / cmd_mgr**|变量/命令管理器|存储类型|
-|**var_act / cmd_act**|变量/命令资源池|资源类型|
-|**stk_act**|调用栈|栈类型|
-|**cmd_def_act**|命令定义函数指针|`act_run_int<cmd_act, rule_int_info> (*)(act_run_param<cmd_act, outer_t>&)`|
-|**cmd_def_set_act**|命令定义表|`cmd_type` → `cmd_def_act`|
-|**cmd_act_param**|执行参数|`act_run_param`|
-|**cmd_act_res**|执行结果|`act_run_int`|
-|**run_ip**|执行位置|`act_cmd_ip`|
-|**parse_run_param**|解析参数|`rparse::run_param<alloc_rule, outer_t>`|
-|**act_def**|`actuator<cmd_act, stk_act, cmd_def_set_act, cb_def, outer_t>`|执行器类型|
-|**parse_op / op_del / op_parse_span**|解析视图|操作数视图类型|
+| **`add_command(owner, index, type, input, increase_reference = false)`** | `result<void>` | `owner/index` 定位命令，`type` 为指令编号。`input` 为 `std::span<const operand>`，从操作数位置 0 开始写入。 |
+| **`add_variable(owner, index, type, begin, input, increase_reference = false)`** | `result<void>` | `owner/index` 定位变量，`type` 为变量类型标签。`begin` 是字节起点，`input` 为 `std::span<const std::byte>`。 |
+| **`clear() noexcept`** | `void` | 清空变量池、命令池和调用栈。在门面上调用时保留指令定义和回调。 |
 
-#### 序列化类型成员
+`owner` 是外层资源索引，`index` 是其中的记录索引。`increase_reference` 控制是否增加已有记录的引用。记录构建失败时撤销本次新建的 owner。输入 span 应在结构修改期间保持有效。
 
-|类型别名/常量|原类型/值|注释|
+### 解析、分配与写回
+
+| 接口 | 返回类型 | 参数与行为 |
 |---|---|---|
-|**serialize_var_base_t**|`rdata::rule_var_base_t`|变量原始字节类型|
-|**serialize_cmd_op_single_t**|`cmd_data::cmd_op_single`|单条操作数|
-|**serialize_imm_target_t**|`cmd_data::imm_target`|立即数目标|
-|**serialize_var_target_t**|`cmd_data::var_target`|变量目标|
-|**serialize_cmd_target_t**|`cmd_data::cmd_target`|命令目标|
-|**serialize_info_t**|`rdata::rule_int_info`|执行诊断|
-|**serialize_var_mgr_index_t**|`var_cont_data::var_mgr_index`|变量资源实例索引|
-|**serialize_var_index_t**|`var_cont_data::var_index`|变量索引|
-|**serialize_var_type_t**|`var_cont_data::var_type`|变量类型|
-|**serialize_var_ref_t**|`var_cont_data::var_ref`|变量引用计数|
-|**serialize_var_pos_t**|`var_cont_data::var_pos`|变量位置|
-|**serialize_cmd_mgr_index_t**|`cmd_data::cmd_mgr_index`|命令资源实例索引|
-|**serialize_cmd_index_t**|`cmd_data::cmd_index`|命令索引|
-|**serialize_cmd_type_t**|`cmd_data::cmd_type`|命令类型|
-|**serialize_cmd_op_index_t**|`cmd_data::cmd_op_index`|操作数索引|
-|**serialize_cmd_op_width_t**|`cmd_data::cmd_op_width`|操作数宽度|
-|**serialize_raw_bytes_size_imm**|`cmd_data::RAW_BYTES_SIZE_IMM_TARGET`|立即数 raw 大小|
-|**serialize_raw_bytes_size_var**|`cmd_data::RAW_BYTES_SIZE_VAR_TARGET`|变量目标 raw 大小|
-|**serialize_raw_bytes_size_cmd**|`cmd_data::RAW_BYTES_SIZE_CMD_TARGET`|命令目标 raw 大小|
-|**serialize_raw_bytes_size_op**|`cmd_data::RAW_BYTES_SIZE_CMD_OP`|操作数 raw 大小|
+| **`parse(source)`** | `result<parsed_operand>` | `source` 是 `operand_location`。按 owner、命令与操作数坐标解析。 |
+| **`parse_operand(operand& source)`** | `result<parsed_operand>` | 直接解析调用方提供的操作数，结果仍可能借用 `source`。 |
+| **`parse_operands(requests, output)`** | `result<std::span<parse_slot>>` | `requests` 为操作数坐标序列，`output` 是调用方提供的结果槽。成功返回有效前缀。 |
+| **`parse_allocated(source, increase_owner = true, increase_record = true)`** | `result<parsed_operand>` | 先按两级引用参数准备资源，再按绝对坐标解析单项。 |
+| **`parse_allocated_mul(requests, scratch, output)`** | `result<std::span<parse_slot>>` | 设置 `allocation_request` 序列，另传 `preparation_slot` 快照缓冲和 `parse_slot` 输出缓冲。 |
+| **`allocate(target, increase_owner = true, increase_record = true)`** | `result<void>` | 由变量或命令目标推导模板参数，确保所需资源存在。 |
+| **`release(target)`** | `result<void>` | 由变量或命令目标推导模板参数，按目标模式释放内容或资源。 |
+| **`write(target, source, scratch = {})`** | `result<write_report>` | 传入两个已解析操作数。`scratch` 是供重叠转换使用的字节缓冲。 |
+| **`erase(target)`** | `result<write_report>` | `target` 是解析得到的 `erase_target`，执行其删除请求。 |
+| **`write_mul(requests, scratch = {})`** | `result<std::size_t>` | `requests` 为 `write_request` 序列，逐项解析目标和源坐标。成功返回完成项数，失败前的成功项保留。 |
 
-### 构造接口
+分配与解析接口末尾直接接受两个布尔参数 `increase_owner` 与 `increase_record`，分别控制外层资源引用与记录引用的增加，两者默认均为 `true`。例如 `allocate(target, false, false)` 表示两级引用都不增加。重复确保已存在的存储时把对应参数传 `false` 以避免重复增加引用，新资源仍获得初始引用。`allocation_request` 对应地把这两项作为独立字段紧随 `allocate` 之后，顺序是 `source`、`allocate`、`increase_owner`、`increase_record`。
 
-|接口签名|注释|
+### 运行期位置同步
+
+下表中的 `position` 均为调用方提供的 `position_type&`。指令上下文的相应方法会传入当前执行位置。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`sync_allocate(target, position, increase_owner = true, increase_record = true)`** | `result<void>` | 按目标准备资源，并同步位置中的命令游标。 |
+| **`sync_release(target, position)`** | `result<void>` | 释放目标所指资源，同时维护执行位置。 |
+| **`sync_parse_allocated(source, position, increase_owner = true, increase_record = true)`** | `result<parsed_operand>` | 从指定坐标准备单项资源、同步位置，再取得解析视图。 |
+| **`sync_parse_allocated_mul(requests, scratch, output, position)`** | `result<std::span<parse_slot>>` | 用独立的快照和输出缓冲进行批量准备与解析。 |
+| **`sync_write(target, source, position, scratch = {})`** | `result<write_report>` | 使用解析后的源和目标写入，同步处理写入引起的位置变化。 |
+| **`sync_erase(target, position)`** | `result<write_report>` | 执行 `erase_target` 删除请求并同步位置。 |
+| **`sync_write_mul(requests, position, scratch = {})`** | `result<std::size_t>` | 按坐标逐项写入，并在本批次中维护传入的位置。 |
+
+### 收缩、复制与移动
+
+| 接口签名 | 参数与行为 |
 |---|---|
-|**rule() = delete**|默认构造已删除|
-|**explicit rule(kit_t& rule_kit_v, user_outer& user_outer_v, const cb_int_outer& cb_int_v, const cb_rc_err_outer& cb_err_rc_v, const cb_err_outer& cb_err_v, const cb_hook_outer& cb_hook_v, const alloc_rule& alloc_val = alloc_rule())**|组合构造；`rule_kit` 持有本对象；存储由传入分配器构造；可能抛分配异常|
-|**rule(const rule&) = delete**|复制构造已删除|
-|**rule& operator=(const rule&) = delete**|复制赋值已删除|
-|**rule(rule&&) = delete**|移动构造已删除|
-|**rule& operator=(rule&&) = delete**|移动赋值已删除|
+| **`result<void> shrink_to_fit()`** | 收缩变量池、命令池和调用栈容量。操作后按需重新获取借用视图。 |
+| **`result<void> copy_from(const rule& other)`** | 深复制 `other` 的程序状态，准备成功后提交。分配器不相等时返回错误。 |
+| **`result<void> copy_to(rule& other) const`** | 深复制本实例的变量、命令和调用栈到已构造的 `other`。 |
+| **`result<void> move_from(rule&& other)`** | 将 `other` 的变量、命令和调用栈转入本实例，替换本实例的原有状态。 |
+| **`result<void> move_to(rule& other)`** | 将本实例的程序状态转入已构造的 `other`。 |
 
-#### rule 构造形参说明
-
-|形参|作用|
-|---|---|
-|`rule_kit_v`|所属门面；`rule` 保存它的地址用于组合 outer|
-|`user_outer_v`|调用方状态；必须比 `rule`/门面活得更久|
-|`cb_int_v`|中断/结束回调指针|
-|`cb_err_rc_v`|资源错误回调指针|
-|`cb_err_v`|执行错误回调指针|
-|`cb_hook_v`|hook 回调指针|
-|`alloc_val`|分配器；构造变量/命令/栈/定义表|
-
-返回：无。
-
-异常：分配失败可能抛 `std::bad_alloc`。
-
-### 成员接口
-
-#### 存储访问
-
-|接口签名|注释|
-|---|---|
-|**var_act& get_var_set()**|无参数。返回变量资源池引用；不抛异常。|
-|**cmd_act& get_cmd_set()**|无参数。返回命令资源池引用；不抛异常。|
-|**stk_act& get_stack()**|无参数。返回调用栈引用；不抛异常。|
-|**cmd_def_set_act& get_cmd_def_set()**|无参数。返回命令定义表引用；不抛异常。|
-|**cb_def& get_call_bak_set()**|无参数。返回回调集合引用；不抛异常。|
-|**act_def& get_actuator_()**|无参数。返回执行器引用；不抛异常。|
-
-上述访问器均为 deducing-this 形式：
-
-```cpp
-template<typename self_this>
-decltype(auto) get_var_set(this self_this&& self) noexcept;
-```
-
-#### 诊断与结果
-
-|接口签名|注释|
-|---|---|
-|**void set_int_info_run(rule_int_info& int_info_save, rule_int_t int_t_v, const rule_int_info_base_error_t& type_base_int_v, const rule_int_info_cont& cont_int_v)**|`int_info_save` 为输出诊断；`int_t_v` 为阶段/类型；`type_base_int_v` 为基础错误；`cont_int_v` 为变量/命令上下文。返回 `void`。|
-|**void set_act_run_int(cmd_act_res& act_run_int_save, act_run_int_t act_int_t_v, cmd_act_param& run_param_v, const std::optional<run_ip>& ip_tgt_v, const rule_int_info& info_v)**|`act_run_int_save` 为输出执行结果；`act_int_t_v` 为结果类型；`run_param_v` 为当前执行参数；`ip_tgt_v` 为可选目标 ip；`info_v` 为诊断。返回 `void`。|
-
-#### 校验转发
-
-|接口签名|注释|
-|---|---|
-|**bool check_cmd_info_run(rule_int_info& int_info_save, const rule_cmd_sgl& cmd_tgt_v, cmd_type cmd_tgt_t_v, std::size_t op_size_v)**|`int_info_save` 为错误输出；`cmd_tgt_v` 为命令；`cmd_tgt_t_v` 为期望类型；`op_size_v` 为期望操作数数量。返回是否通过。|
-|**bool check_cmd_op_info_run(rule_int_info& int_info_save, const rule_cmd_sgl& cmd_v, cmd_op_index op_index_v, cmd_op_type op_t_v, bool is_exc)**|`int_info_save` 为错误输出；`cmd_v` 为命令；`op_index_v` 为操作数下标；`op_t_v` 为期望种类；`is_exc` 为执行态/校验态。返回是否匹配。|
-|**bool check_cmd_op_info_mul_run(rule_int_info& int_info_save, const std::initializer_list<ck_cmd_op_set>& op_check_set)**|`int_info_save` 为错误输出；`op_check_set` 为批量校验项。返回全部是否通过。|
-
-#### 解析/转换转发
-
-|接口签名|注释|
-|---|---|
-|**template<typename tgt_t> bool transform_raw_bytes_to_run(rule_int_info& int_info_save, const std::span<rule_var_base_t>& span_raw_bytes_v, tgt_t& res_save)**|`int_info_save` 为错误输出；`span_raw_bytes_v` 为 raw bytes；`res_save` 为输出目标。返回是否转换成功。|
-|**template<typename tgt_t> bool transform_tgt_to_raw_bytes_run(rule_int_info& int_info_save, const tgt_t& tgt_v, const std::span<rule_var_base_t>& span_raw_bytes_save)**|`int_info_save` 为错误输出；`tgt_v` 为输入目标；`span_raw_bytes_save` 为输出 raw bytes。返回是否成功。|
-|**bool get_parse_op_run(rule_int_info& int_info_save, cmd_act_param& run_param_v, const rule_cmd_sgl& cmd_v, cmd_op_index op_index_v, parse_op& op_save, bool is_alloc_rc, bool is_incr_ref, bool is_alloc_only = false)**|`int_info_save` 为诊断输出；`run_param_v` 为执行参数；`cmd_v` 为命令；`op_index_v` 为操作数下标；`op_save` 为输出解析结果；`is_alloc_rc` 控制资源分配；`is_incr_ref` 控制引用递增；`is_alloc_only=true` 时只分配资源，不解析、不保存 op 引用。返回是否成功。|
-|**bool get_parse_op_mul_run(rule_int_info& int_info_save, cmd_act_param& run_param_v, const std::initializer_list<op_handle_set<alloc_rule>>& op_set)**|`int_info_save` 为诊断；`run_param_v` 为执行参数；`op_set` 为批量解析配置。返回是否全部成功。|
-|**void get_op_parse_span_run(parse_op& op_v, op_parse_span& op_span_save)**|`op_v` 为输入解析结果；`op_span_save` 为输出投影。返回 `void`。|
-|**bool get_op_parse_span_mul_run(const std::initializer_list<op_span_set<alloc_rule>>& op_span_get_set)**|`op_span_get_set` 为批量投影配置。返回是否全部成功。|
-
-#### 资源/写回转发
-
-|接口签名|注释|
-|---|---|
-|**template<typename rc_tgt_t> bool alloc_rc_run(rule_int_info& int_info_save, cmd_act_param& run_param_v, const rc_tgt_t& rc_tgt_v, bool is_incr_ref_ow, bool is_incr_ref_tgt)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`rc_tgt_v` 为资源目标；`is_incr_ref_ow/tgt` 控制两类引用递增。返回是否成功。|
-|**template<typename rc_tgt_t> bool dealloc_rc_run(rule_int_info& int_info_save, cmd_act_param& run_param_v, const rc_tgt_t& rc_tgt_v)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`rc_tgt_v` 为资源目标。返回是否成功。|
-|**bool write_op_span_run(rule_int_info& int_info_save, cmd_act_param& run_param_v, parse_op& write_tgt, parse_op& write_src)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`write_tgt` 为目标；`write_src` 为源。返回是否成功。|
-|**bool write_op_span_mul_run(rule_int_info& int_info_save, cmd_act_param& run_param_v, const std::initializer_list<write_op_set<alloc_rule>>& write_set)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`write_set` 为批量写回配置。返回是否全部成功；不提供整批回滚。|
-
-#### 回调与定义
-
-|接口签名|注释|
-|---|---|
-|**void set_cb_int(const cb_int_outer& cb_int_v)**|`cb_int_v` 为中断/结束函数指针；替换旧回调。返回 `void`。|
-|**void set_cb_err_rc(const cb_rc_err_outer& cb_err_rc_v)**|`cb_err_rc_v` 为资源错误函数指针；替换旧回调。返回 `void`。|
-|**void set_cb_err(const cb_err_outer& cb_err_v)**|`cb_err_v` 为执行错误函数指针；替换旧回调。返回 `void`。|
-|**void set_cb_hook(const cb_hook_outer& cb_hook_v)**|`cb_hook_v` 为 hook 函数指针；替换旧回调。返回 `void`。|
-|**void add_set_cmd_def(cmd_type cmd_id_v, cmd_def_act cmd_act_v)**|`cmd_id_v` 为命令类型键；`cmd_act_v` 为命令执行函数指针。返回 `void`。|
-
-#### 存储写入与执行
-
-|接口签名|注释|
-|---|---|
-|**bool add_set_cmd_set(cmd_mgr_index rc_index, cmd_index cmd_index_v, cmd_type cmd_type_v, cmd_op_index cmd_op_index_v, const std::initializer_list<cmd_op_single>& cmd_op_v)**|装载期接口：在 `rc_index` 命令池的 `cmd_index_v` 位置写入命令；`rc_index` 为资源实例，`cmd_index_v` 为命令编号，`cmd_type_v` 为类型，`cmd_op_index_v` 为操作数起点，`cmd_op_v` 为操作数列表。返回是否成功。|
-|**bool add_set_cmd_set(cmd_mgr_index rc_index, cmd_index cmd_index_v, cmd_type cmd_type_v, cmd_op_index cmd_op_index_v, std::span<const cmd_op_single> cmd_op_v)**|装载期接口；同上，用 `cmd_op_v` 的 span 提供操作数。|
-|**bool add_set_var_set(var_mgr_index rc_index, var_index var_index_v, var_type var_type_v, var_pos pos_begin_v, const std::span<rule_var_base_t>& span_write_v)**|装载期接口：在 `rc_index` 变量池的 `var_index_v` 上写入变量内容；`rc_index` 为资源实例，`var_index_v` 为变量编号，`var_type_v` 为类型，`pos_begin_v` 为字节起点，`span_write_v` 为内容。返回是否成功。|
-|**void run(cmd_mgr_index rc_index, cmd_index cmd_index_v)**|`rc_index` 为命令资源实例；`cmd_index_v` 为命令编号。清空调用栈后执行；返回 `void`。|
-|**void resume(const run_ip& ip_v)**|`ip_v` 为恢复位置。保留调用栈继续执行；返回 `void`。|
-|**void copy_from(const rule& rule_v)**|`rule_v` 为源实例。复制变量、命令、栈、定义和回调；返回 `void`。|
-|**void copy_to(kit_t& rule_kit_v, rule& rule_v)**|`rule_kit_v` 为目标的门面；`rule_v` 为目标 rule。复制并重绑 actuator/outer；返回 `void`。|
-|**void shrink_to_fit()**|无参数。收缩存储；返回 `void`。|
-|**void clear()**|无参数。清空存储；返回 `void`。|
+两个实例的分配器必须相等。移动成功后，源的变量、命令和栈为空，可重新构建程序；分配器不匹配时返回 `check_code::allocator_mismatch`，双方状态保留。对同一实例进行复制或移动直接返回成功。
 
 ### rule_check
 
-|接口签名|注释|
-|---|---|
-|**bool check_cmd_info(rule_int_info& int_info_save, const rule_cmd_sgl& cmd_tgt_v, cmd_type cmd_tgt_t_v, std::size_t op_size_v)**|`int_info_save` 为错误输出；`cmd_tgt_v` 为命令；`cmd_tgt_t_v` 为期望类型；`op_size_v` 为期望操作数数量。返回是否通过。|
-|**bool check_cmd_op_info(rule_int_info& int_info_save, const rule_cmd_sgl& cmd_v, cmd_op_index op_index_check_v, cmd_op_type op_t_check_v, bool is_exc)**|`int_info_save` 为错误输出；`cmd_v` 为命令；`op_index_check_v` 为操作数下标；`op_t_check_v` 为期望种类；`is_exc` 为执行态/校验态。返回是否匹配。|
-|**bool check_cmd_op_info_mul(rule_int_info& int_info_save, const std::initializer_list<ck_cmd_op_set>& op_check_set)**|`int_info_save` 为错误输出；`op_check_set` 为批量校验项。返回全部是否通过。|
+自由函数位于 [rule_check.h](src/kernel/rule/rule_check.h)，适用于已有命令视图的调用方。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`rule_vm::check_command(view, type, minimum_operands)`** | `result<void>` | 检查命令类型及最低操作数数量。 |
+| **`rule_vm::check_operand(view, index, kind, exclude = false)`** | `result<void>` | 检查操作数下标和种类。`exclude` 反转匹配，`both` 只检查下标。 |
 
 ### rule_parse
 
-|接口签名|注释|
-|---|---|
-|**bool get_parse_op(rule_int_info& int_info_save, rule_cmd_act_param<alloc, outer>& run_param_v, const rule_cmd_sgl& cmd_v, cmd_op_index op_index_v, parse_op& op_save, bool is_alloc_rc, bool is_incr_ref, bool is_alloc_only = false)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`cmd_v` 为命令；`op_index_v` 为操作数下标；`op_save` 为输出解析结果；`is_alloc_rc` 控制资源分配；`is_incr_ref` 控制引用递增；`is_alloc_only=true` 时只分配资源，不解析、不保存 op 引用。返回是否成功。|
-|**bool get_parse_op_mul(rule_int_info& int_info_save, rule_cmd_act_param<alloc, outer>& run_param_v, const std::initializer_list<op_handle_set<alloc>>& op_set)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`op_set` 为批量解析配置。返回是否全部成功。|
-|**void get_op_parse_span(parse_op& op_v, op_span& op_span_save)**|`op_v` 为输入解析结果；`op_span_save` 为输出投影。返回 `void`。|
-|**bool get_op_parse_span_mul(const std::initializer_list<op_span_set<alloc>>& op_span_get_set)**|`op_span_get_set` 为批量投影配置。返回是否全部成功。|
+在 [parsing](src/kernel/parsing) 下按纯解析、可选分配和位置适配划分。按绝对坐标解析时先查 owner、命令和操作数。每一阶段错误可携带 source、phase、底层 kernel 或 codec 原因。
+
+低层入口位于 `rule_parse`，表中的 `vars` 和 `cmds` 为宿主传入的资源池。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`parse_at(vars, cmds, source, codec = {})`** | `result<parsed_operand>` | 按绝对操作数坐标解析单项。 |
+| **`parse_operand(vars, cmds, operand, codec = {})`** | `result<parsed_operand>` | 直接解析可修改的操作数，结果可能借用该操作数。 |
+| **`parse_mul(vars, cmds, requests, output, codec = {})`** | `result<std::span<output_slot>>` | 按请求批量纯解析，结果写入调用方提供的槽位。 |
+| **`parse_allocated(vars, cmds, source, increase_owner = true, increase_record = true, codec = {})`** | `prepared_result<parsed_operand>` | 准备资源后解析单项。 |
+| **`parse_allocated_mul(vars, cmds, requests, scratch, output, codec = {})`** | `prepared_result<std::span<output_slot>>` | 分阶段快照、准备资源及批量解析。 |
+| **`sync_parse_allocated(vars, cmds, source, position, increase_owner = true, increase_record = true, codec = {})`** | `prepared_result<parsed_operand>` | 同步准备和解析单项。`position` 接受低层命令游标或执行位置。 |
+| **`sync_parse_allocated_mul(vars, cmds, requests, scratch, output, position, codec = {})`** | `prepared_result<std::span<output_slot>>` | 同步准备并批量解析；`position` 支持两种同类重载。 |
 
 ### rule_transform
 
-|接口签名|注释|
-|---|---|
-|**template<typename tgt_t> bool transform_raw_bytes_to(rule_int_info& int_info_save, const std::span<rule_var_base_t>& span_raw_bytes_v, tgt_t& res_save)**|`int_info_save` 为错误输出；`span_raw_bytes_v` 为 raw bytes；`res_save` 为输出目标。返回是否转换成功。|
-|**template<typename tgt_t> bool transform_tgt_to_raw_bytes(rule_int_info& int_info_save, const tgt_t& tgt_v, const std::span<rule_var_base_t>& span_raw_bytes_save)**|`int_info_save` 为错误输出；`tgt_v` 为输入目标；`span_raw_bytes_save` 为输出 raw bytes。返回是否成功。|
+在 [transformation](src/kernel/transformation) 下负责纯编解码。独立的 [target_codec](src/kernel/target_codec) 处理目标字段，既用于 transform，也用于指针模式解析。
+
+编码和解码使用调用方缓冲。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`rule_vm::transform::encode(value, output)`** | `result<void>` | 按目标类型编码到字节 span。 |
+| **`rule_vm::transform::decode<type_t>(input)`** | `result<type_t>` | 从字节 span 解出指定类型的值。 |
+| **`rule_vm::transform::transform_tgt_to_raw_bytes(value, output)`** | `result<void>` | 与 `encode` 对应的转换入口。 |
+| **`rule_vm::transform::transform_raw_bytes_to(input, value)`** | `result<void>` | 解码成功后写入调用方传入的对象。 |
+| **`rule_vm::codec::encode(target, bytes)`** | `std::expected<void, codec_error>` | 编码单个变量或命令目标描述符。 |
+| **`rule_vm::codec::decode_var(bytes) / rule_vm::codec::decode_cmd(bytes)`** | `std::expected<variable_target, codec_error> / std::expected<command_target, codec_error>` | 按目标类型解码描述符，供指针模式使用。 |
 
 ### rule_write
 
-|接口签名|注释|
-|---|---|
-|**bool del_op_target(rule_int_info& int_info_save, rule_cmd_act_param<alloc, outer>& run_param_v, const cmd_target& cmd_tgt_v)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`cmd_tgt_v` 为命令删除目标。返回是否成功。|
-|**bool del_op_target(rule_int_info& int_info_save, rule_cmd_act_param<alloc, outer>& run_param_v, const var_target& var_tgt_v)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`var_tgt_v` 为变量删除目标。返回是否成功。|
-|**bool write_op_span(rule_int_info& int_info_save, rule_cmd_act_param<alloc, outer>& run_param_v, parse_op& write_tgt, parse_op& write_src)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`write_tgt` 为目标；`write_src` 为源。返回是否成功。|
-|**bool write_op_span_mul(rule_int_info& int_info_save, rule_cmd_act_param<alloc, outer>& run_param_v, const std::initializer_list<write_op_set<alloc>>& write_set)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`write_set` 为批量写回配置。返回是否全部成功；无整批回滚。|
+在 [writing](src/kernel/writing) 下分离纯写入计划、复制/编码/解码和资源适配。erase 在资源层执行；同步适配传入命令游标或执行位置。
+
+`rule_write` 及公开别名 `rule_vm::writing` 的调用入口如下。`scratch` 为可选的独立字节缓冲。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`plan_write<target_type, source_type>(target_count, source_count)`** | `result<write_plan>` | 按元素数量、类型及编码宽度计算写入计划。 |
+| **`write_span(target, source, scratch = {}) / write_views(target, source, scratch = {})`** | `result<write_plan>` | 写入类型化 span 或写入视图。 |
+| **`write_access(target, source, scratch = {})`** | `result<write_plan>` | 以解析所得的访问视图执行普通写入；删除请求交给资源写入接口。 |
+| **`write_parsed(vars, cmds, target, source, scratch = {}) / erase(vars, cmds, target)`** | `resource_result<write_report>` | 写回解析结果或释放删除目标。 |
+| **`write_mul(vars, cmds, requests, scratch = {})`** | `resource_result<std::size_t>` | 按请求批量解析并写回。遇错停止，先前完成项保留。 |
+| **`sync_write_parsed(vars, cmds, target, source, position, scratch = {}) / sync_erase(vars, cmds, target, position)`** | `resource_result<write_report>` | 同步写回或删除；传入命令游标或执行位置。 |
+| **`sync_write_mul(vars, cmds, requests, position, scratch = {})`** | `resource_result<std::size_t>` | 批量写回并维护传入的位置。 |
 
 ### rule_alloc
 
-|接口签名|注释|
-|---|---|
-|**template<typename rc_tgt_t> bool alloc_rc(rule_int_info& int_info_save, rule_cmd_act_param<alloc, outer>& run_param_v, const rc_tgt_t& rc_tgt_v, bool is_incr_ref_ow, bool is_incr_ref_tgt)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`rc_tgt_v` 为资源目标；`is_incr_ref_ow/tgt` 控制两类引用递增。返回是否成功。|
-|**template<typename rc_tgt_t> bool dealloc_rc(rule_int_info& int_info_save, rule_cmd_act_param<alloc, outer>& run_param_v, const rc_tgt_t& rc_tgt_v)**|`int_info_save` 为错误输出；`run_param_v` 为执行参数；`rc_tgt_v` 为资源目标。返回是否成功。|
+在 [allocation](src/kernel/allocation) 下提供变量与命令的存储准备和释放。错误保留 action、phase、request 和可选 cause。普通重载与位置同步适配分离；成功部分、回滚范围与资源计数由具体操作决定。
+
+低层接口位于 `rule_alloc`，其中 `request` 为变量目标或命令目标。
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`alloc_rc(vars, cmds, request, increase_owner = true, increase_record = true)`** | `rule_alloc::result` | 为目标准备资源。两个布尔参数分别控制所有者引用和记录引用。 |
+| **`dealloc_rc(vars, cmds, request)`** | `rule_alloc::result` | 按描述符模式释放记录、区间或资源引用。 |
+| **`sync_alloc_rc(vars, cmds, request, position, increase_owner = true, increase_record = true)`** | `rule_alloc::result` | 准备资源并同步传入的命令游标或执行位置。 |
+| **`sync_dealloc_rc(vars, cmds, request, position)`** | `rule_alloc::result` | 释放资源并同步传入的命令游标或执行位置。 |
+
 ## rule_kit 门面
 
 ### 完整签名
 
-```cpp
-template<
-    typename alloc_rule_kit = std::allocator<int>,
-    typename user_outer = std::monostate>
-class rule_kit;
-```
+~~~cpp
+namespace rule_vm
+{
+    template<typename user_t = std::monostate,
+        typename allocator_t = std::allocator<std::byte>>
+    class rule_kit;
+}
+~~~
 
-### 模板参数
-
-|参数|意义|
+| 模板参数 | 含义 |
 |---|---|
-|**alloc_rule_kit**|内核所有容器使用的分配器；通过 `allocator_traits::rebind_alloc` 派生内部容器分配器|
-|**user_outer**|调用方自定义的外部状态类型，随组合 `outer` 注入回调|
+| user_t | 宿主状态类型，handler 从 call.get_user() 访问 |
+| allocator_t | 分配器，位于最后，默认 std::allocator<std::byte> |
 
-### 类型成员
+rule_kit 继承 rule<allocator_t>。构造接收 user_t& 和可选的 const allocator_t&。user 必须比门面活得更久。无需业务状态时，可创建 std::monostate 对象传入。
 
-|类型别名|原类型|注释|
-|---|---|---|
-|**owner_t**|`rule<alloc_rule_kit, user_outer>`|门面持有的组合引擎类型。它拥有变量/命令资源池、调用栈和回调表；`get_owner()` 返回的就是该类型。普通用户不需要自行构造 `owner_t`，应由 `rule_kit` 统一持有。|
-|**outer_t**|`rule_kit_outer<rule_kit, user_outer>`|回调首参类型。`outer.get_kit()` 取回门面，`outer.get_user()` 取回调用方状态；两者都是指针语义，生命周期由门面保证。|
-|**allocator_type**|`alloc_rule_kit`|门面分配器。用于构造 `rule` 及内部两个操作数复用缓冲；不直接用于外部业务对象分配。|
-|**user_outer_type**|`user_outer`|调用方自定义状态类型。构造 `rule_kit` 时以引用传入，之后可在任意回调中通过 `outer.get_user()` 访问；不会被内核复制。|
-|**data_t**|`rule_var_base_t`|变量原始字节类型（`std::byte`）。`get_var_cont_info` 的 `span_cont` 就是该类型的视图，读取时按变量类型解释。|
-|**op_cont**|`owner_t::parse_op`|解析后的单个操作数视图。由 `get_op_parse` 生成，包含原始字节/变量目标/命令目标的解析结果。|
-|**op_del**|`owner_t::op_del`|删除标记，用于 `get_op_cont_span` 生成的投影中表达“该操作数应删除”。|
-|**op_cont_span**|`owner_t::op_parse_span`|操作数投影。`get_op_cont_span` 将 `op_cont` 投影成该类型，供写回/删除路径使用。|
-|**cmd_invoke_param**|`owner_t::cmd_act_param`|执行器直接传给命令函数的参数。直接 act handler 使用它；门面 handler 不直接接收该类型。|
-|**cmd_invoke_res**|`owner_t::cmd_act_res`|执行器接收的命令返回结果。直接 act handler 返回它；门面 handler 返回 `rule_kit_cmd_res`。|
-|**cmd_invoke_act_ip**|`owner_t::run_ip`|执行位置。用于 `run`、`resume`、`save/load` 以及回调参数；由命令管理器迭代器和栈共同表达。|
-|**cmd_invoke_proxy_param**|`rule_kit_cmd_param<alloc_rule_kit, user_outer>`|门面 handler 参数。包含 `owner`、`int_info_save`、`cmd_info`，所有需要 `proxy_param` 的门面校验/解析接口都由它提供错误上下文。|
-|**cmd_invoke_info**|`rule_kit_cmd_info<alloc_rule_kit, user_outer>`|当前命令信息。包含当前 ip、命令管理器和命令视图；用于 `check_cmd`/`get_op_parse` 等“使用当前命令”的重载。|
-|**cmd_invoke_def**|`owner_t::cmd_def_act`|命令定义函数指针，签名为 `act_run_int<cmd_act, rule_int_info> (*)(act_run_param<cmd_act, outer_t>&)`。`add_set_cmd_def` 接收该类型，不是 `std::function`。|
-|**cmd_invoke_proxy**|`rule_kit_cmd_proxy_call<alloc_rule_kit, user_outer>`|把“接收 `rule_kit_cmd_param&` 的门面 handler”适配成“接收 act 参数”的可注册函数指针。用于编写更友好的门面命令实现。|
+### 类型成员与内部绑定
 
-### 数据成员
-
-|成员|类型|注释|
-|---|---|---|
-|**owner**|`owner_t`|门面唯一持有的组合引擎。变量、命令、栈、回调都从这里访问；用户不要绕过它单独构造存储。|
-|**op_cont_buf**|`std::vector<op_cont, alloc_op_cont_buf>`|`get_op_parse` 的复用缓冲。只增不减；请求数量变大时 `resize`，因此旧 span/指针会失效。不要手动写入。|
-|**op_cont_span_buf**|`std::vector<op_cont_span, alloc_op_cont_span_buf>`|`get_op_cont_span` 的复用缓冲。生命周期规则与 `op_cont_buf` 相同。|
-|**span_op_cont**|`std::span<op_cont>`|指向 `op_cont_buf` 中“最近一次解析结果”的窗口。每次 `get_op_parse` 覆盖它；`get_span_op_cont` 返回该窗口的引用。|
-|**span_op_cont_span**|`std::span<op_cont_span>`|指向 `op_cont_span_buf` 中“最近一次投影结果”的窗口。每次 `get_op_cont_span` 覆盖它。|
-|**span_stack**|`std::span<cmd_invoke_act_ip>`|`get_stack(size)` 设置的调用栈窗口。下一次 `get_stack` 或 `clear` 后失效。|
-
-### 构造接口
-
-|接口签名|注释|
+| 类型或成员 | 用途 |
 |---|---|
-|**rule_kit() = delete**|禁止默认构造。门面必须绑定外部状态和回调，否则执行时无法获得 `outer`/用户数据。|
-|**explicit rule_kit(const rule_kit_cmd_cb_int<alloc_rule_kit, user_outer>& cb_int_v, const rule_kit_cmd_cb_rc_err<alloc_rule_kit, user_outer>& cb_err_rc_v, const rule_kit_cmd_cb_err<alloc_rule_kit, user_outer>& cb_err_v, const rule_kit_cmd_cb_hook<alloc_rule_kit, user_outer>& cb_hook_v, user_outer& user_outer_v, const alloc_rule_kit& alloc_val = alloc_rule_kit())**|构造门面并创建全部内部存储。4 个回调可为 `nullptr`；为空时按“空回调”规则终止/放行。`user_outer_v` 以引用保存，必须比门面活得更久。`alloc_val` 用于 `rule` 和两个复用缓冲；分配失败可能抛 `std::bad_alloc`。|
-|**rule_kit(const rule_kit&) = delete**|禁止复制。门面持有存储、缓冲和组合指针，复制会破坏 `outer` 指向。需要复制存储时用 `copy_from`/`copy_to`。|
-|**rule_kit& operator=(const rule_kit&) = delete**|禁止复制赋值。|
-|**rule_kit(rule_kit&&) = delete**|禁止移动。组合 `outer` 中的 kit 指针在构造时绑定到本对象地址，移动会使回调指向旧地址。|
-|**rule_kit& operator=(rule_kit&&) = delete**|禁止移动赋值。|
+| rule_type / allocator_type | 基类和分配器类型 |
+| ip_type / position_type | 绝对位置标识和带派生游标的执行位置 |
+| rule_kit_cmd_param_type / rule_kit_cmd_res_type | 单次 handler 参数及返回 |
+| handler_type / definition_map | 函数指针及命令定义表 |
+| call_back_set / actuator_ | 宿主回调设置及持久执行器 |
 
-#### 构造形参说明
-
-|形参|作用|
-|---|---|
-|`cb_int_v`|中断/结束回调函数指针；可为 `nullptr`|
-|`cb_err_rc_v`|资源/迭代器错误回调；可为 `nullptr`|
-|`cb_err_v`|执行器错误回调；可为 `nullptr`|
-|`cb_hook_v`|hook 回调；可为 `nullptr`|
-|`user_outer_v`|调用方状态引用；必须比门面活得更久，门面不复制它|
-|`alloc_val`|分配器；构造 `rule` 和两个操作数复用缓冲|
-
-返回：无。
-
-异常：分配器/容器分配失败可能抛 `std::bad_alloc`。
+执行器在构造时引用门面自己的命令池、栈、定义表与适配器。复制或移动后重新绑定目标门面的成员。移动也重新确认源门面的自身绑定，源可继续装载和执行程序。
 
 ### 门面函数规则总览
 
-|阶段|函数组|输入|输出/失败|关键规则|
-|---|---|---|---|---|
-|**校验**|`check_cmd*`|`proxy_param`、命令、类型、数量|`bool`；失败写 `int_info`|只校验，不修改存储|
-|**读取**|`get_var_cont_info` / `get_cmd_cont_info`|池索引、变量/命令索引、begin/width|`optional<read_info>`；失败写 `int_info`|返回 `ref` 快照；`span` 指向存储，修改后失效|
-|**解析**|`get_op_parse*`|`proxy_param`、操作数下标|`optional<reference_wrapper<span<op_cont>>>`|成功结果来自复用缓冲；`is_alloc_rc` 可能分配资源|
-|**投影**|`get_op_cont_span`|`span<op_cont>`|`optional<reference_wrapper<span<op_span>>>`|只投影；写回时 `write_op_cont_span` 会内部自行投影|
-|**资源**|`alloc` / `dealloc`|目标|`bool`；失败写 `int_info`|增减资源引用；`dealloc` 失败可能已部分清理|
-|**写回**|`write_op_cont_span`|目标 `op_cont`、源 `op_cont`|`bool`；失败写 `int_info`|先投影、再预检查、再写；目标为 `op_del` 时删除；无整批回滚|
-|**存储**|`add_set_cmd_set` / `add_set_var_set`|池索引、索引、类型、内容|`bool`|写入/扩容会使旧 span、iterator、`cmd_sgl` 失效|
-|**执行**|`run` / `resume`|ip|`void`|错误走回调；不捕获异常|
-|**序列化**|`save` / `load`|ip、`filesystem::path`|`bool`|`load` 失败会清空目标 rule；路径/流异常可能抛出|
+| 接口分区 | 调用场景 | 入口 |
+|---|---|---|
+| 状态访问 | 读取门面配置、变量、命令或栈 | `get_state` / `get_command` / `get_variable` / `get_stack_view` |
+| 静态构建与配置 | 由宿主组装程序、设置回调、注册指令 | `add_command` / `add_variable` / `get_callbacks` / `register_instruction` |
+| 静态执行控制 | 由宿主启动、单步或恢复执行 | `begin` / `step` / `run` / `resume` |
+| 动态解析与修改 | 在 handler 中检查操作数、解析、分配与写回 | `call.check_operand` / `call.parse` / `call.parse_allocated_mul` / `call.allocate` / `call.write_mul` |
+| 位置同步 | 底层调用方持有运行中的 `position`，结构修改时一并更新游标 | `sync_allocate` / `sync_parse_allocated_mul` / `sync_write_mul` |
+| 序列化 | 由宿主保存或加载程序状态 | `save` / `load` / `save_file` / `load_file` |
+| 辅助 | 复制或移动状态、收缩容器或执行纯转换 | `copy_from` / `copy_to` / `move_from` / `move_to` / `shrink_to_fit` / `rule_vm::transform::encode` / `decode` |
 
-这组规则可以概括为：
-
-```text
-check_*       只判断，不写入
-get_*         取视图，不能跨下一次解析保存
-alloc/dealloc 管引用，必须成对考虑
-write_*       先投影/预检查，再写回
-add_set_*     直接改存储，旧视图立即失效
-run/resume    错误走回调，异常给调用方
-save/load     整体状态，失败清空
-```
+`run` 属于宿主的静态执行入口。执行进入 handler 后，`rule_kit_cmd_param` 提供动态操作并传递该次调用的执行位置。`parse` 也可在宿主准备程序时使用；运行中的结构修改通过 handler 对应方法或显式 `sync_*` 接口同步位置。
 
 ### 成员接口
 
-#### 状态访问
-
-|接口签名|注释|
-|---|---|
-|**rule& get_owner() noexcept**|返回门面持有的组合引擎。用于访问底层存储、执行器或注册直接 act handler；返回引用，不允许在门面析构后继续保存。|
-|**const std::span<op_cont>& get_span_op_cont() noexcept**|返回最近一次 `get_op_parse` 的窗口。未解析时 `size()==0`；下一次解析后内容可能变化，不能跨命令保存。|
-|**const std::span<op_cont_span>& get_span_op_cont_span() noexcept**|返回最近一次 `get_op_cont_span` 的窗口。未投影时为空；下一次投影后内容可能变化。|
-|**const std::span<cmd_invoke_act_ip>& get_span_stack() noexcept**|返回最近一次 `get_stack` 设置的栈窗口。未设置时为空；`get_stack`/`clear` 后失效。|
-|**std::reference_wrapper<const std::span<cmd_invoke_act_ip>> get_stack(std::size_t size_v)**|把调用栈前 `size_v` 个元素设置为可观察窗口并返回引用。`size_v` 不能超过实际栈大小；`size_v==0` 得到空窗口。下一次 `get_stack` 覆盖窗口；`run` 修改栈后内容可能变化，只能即时使用。|
-
-#### `get_stack` 形参说明
-
-|形参|作用|
-|---|---|
-|`size_v`|要观察的栈元素数量；从栈首开始取 `[0, size_v)`|
-
-返回：`std::reference_wrapper<const std::span<cmd_invoke_act_ip>>`，引用内部 `span_stack`。
-
-异常：不主动抛异常；调用方必须保证 `size_v <= owner.get_stack().size()`，否则 span 构造越界属于调用方错误。
-
-#### 变量/命令读取
-
-|接口签名|注释|
-|---|---|
-|**std::optional<rule_kit_var_read_info> get_var_cont_info(cmd_invoke_proxy_param& proxy_param, var_cont_data::var_mgr_index mgr_index_v, var_cont_data::var_index var_index_v, var_cont_data::var_pos var_pos_begin_v, var_cont_data::var_read_width read_width_v)**|按 `mgr_index/index` 定位变量，再读取 `[pos_begin, pos_begin+width)`。成功返回含 `ref` 的快照；失败返回 `nullopt` 并把具体 `kernel_error`/阶段/上下文写入 `proxy_param.get_int_info_save()`。`ref` 是当前引用计数，读取不增减；`span_cont` 指向存储，写入/删除/扩容后失效。典型用法：先判断 `has_value()`，再用 `get_ref()` 判断是否共享，最后用 `get_span_cont()` 只读解释内容。|
-|**std::optional<rule_kit_cmd_read_info> get_cmd_cont_info(cmd_invoke_proxy_param& proxy_param, cmd_data::cmd_mgr_index mgr_index_v, cmd_data::cmd_index cmd_index_v, cmd_data::cmd_op_index cmd_op_begin_v, cmd_data::cmd_op_width read_width_v)**|按 `mgr_index/index` 定位命令，再读取操作数 `[begin, begin+width)`。成功返回含 `ref` 的快照；失败返回 `nullopt` 并写 `int_info`：命令不存在、引用计数读取失败、`begin` 越界、`begin+width` 溢出或超出命令内容都会失败。`ref` 是命令当前引用计数，读取不增减。`span_cont` 指向命令存储，写入/删除/扩容后失效。|
-
-#### `get_var_cont_info` 形参说明
-
-```cpp
-std::optional<rule_kit_var_read_info> get_var_cont_info(
-    cmd_invoke_proxy_param& proxy_param,
-    var_cont_data::var_mgr_index mgr_index_v,
-    var_cont_data::var_index var_index_v,
-    var_cont_data::var_pos var_pos_begin_v,
-    var_cont_data::var_read_width read_width_v);
-```
-
-|形参|作用|
-|---|---|
-|`proxy_param`|当前门面 handler 参数；提供 `int_info_save`，失败时写入具体错误和上下文|
-|`mgr_index_v`|要读取的变量资源实例编号；对应 `var_mgr_index`|
-|`var_index_v`|该实例内的变量编号；与 `mgr_index_v` 一起定位变量|
-|`var_pos_begin_v`|变量内读取起点，单位是字节|
-|`read_width_v`|读取宽度，单位是字节；读取区间为 `[begin, begin+width)`|
-
-返回：`std::optional<rule_kit_var_read_info>`。成功时含变量类型、`ref`、`span_cont`；失败返回 `std::nullopt`。
-
-失败/异常：失败不抛内核异常，错误写入 `proxy_param.get_int_info_save()`；底层容器分配失败等标准库异常可能向外传播。
-
-#### `get_cmd_cont_info` 形参说明
-
-```cpp
-std::optional<rule_kit_cmd_read_info> get_cmd_cont_info(
-    cmd_invoke_proxy_param& proxy_param,
-    cmd_data::cmd_mgr_index mgr_index_v,
-    cmd_data::cmd_index cmd_index_v,
-    cmd_data::cmd_op_index cmd_op_begin_v,
-    cmd_data::cmd_op_width read_width_v);
-```
-
-|形参|作用|
-|---|---|
-|`proxy_param`|当前 handler 参数，失败时提供 `int_info` 写回|
-|`mgr_index_v`|命令资源实例编号|
-|`cmd_index_v`|该实例内命令编号|
-|`cmd_op_begin_v`|起始操作数下标，单位是 `cmd_op_single` 个数|
-|`read_width_v`|读取操作数数量，单位是 `cmd_op_single` 个数|
-
-返回：成功 `rule_kit_cmd_read_info`（含 `ref`、`span_cont`）；失败 `std::nullopt`。
-
-失败/异常：失败写 `int_info`；会检查 `begin` 越界、`begin + width` 溢出、宽度超出命令内容，以及命令 `ref` 读取失败。
-
-#### 校验
-
-|接口签名|注释|
-|---|---|
-|**bool check_cmd_ex(cmd_invoke_proxy_param& proxy_param, const rule_kit_cmd_sgl& cmd_v, cmd_data::cmd_type cmd_t_v, std::size_t cmd_op_quan_v)**|校验“指定命令”的类型是否等于 `cmd_t_v`、操作数数量是否等于 `cmd_op_quan_v`。成功返回 `true`；失败返回 `false` 并写 `int_info`。适用于门面 handler 拿到显式命令快照的场景。|
-|**bool check_cmd(cmd_invoke_proxy_param& proxy_param, cmd_data::cmd_type cmd_t_v, std::size_t cmd_op_quan_v)**|使用 `proxy_param.get_cmd_info().get_cmd_sgl()`（当前命令）调用 `check_cmd_ex`。适用于普通 handler 的“先校验再执行”。|
-|**bool check_cmd_op_ex(cmd_invoke_proxy_param& proxy_param, const rule_kit_cmd_sgl& cmd_v, cmd_data::cmd_op_index cmd_op_index_v, cmd_data::cmd_op_type cmd_op_t_v, bool is_exec)**|校验指定命令第 `cmd_op_index_v` 个操作数是否属于 `cmd_op_t_v`。`is_exec` 为 `true` 时按执行态判断，`false` 时按校验态判断。失败写 `int_info`；越界/类型不符分别记录不同诊断。|
-|**bool check_cmd_op(cmd_invoke_proxy_param& proxy_param, cmd_data::cmd_op_index cmd_op_index_v, cmd_data::cmd_op_type cmd_op_t_v, bool is_exec)**|使用当前命令调用 `check_cmd_op_ex`；适合在 handler 中快速校验某个操作数。|
-
-#### `check_cmd_ex` / `check_cmd` 形参说明
-
-```cpp
-bool check_cmd_ex(
-    cmd_invoke_proxy_param& proxy_param,
-    const rule_kit_cmd_sgl& cmd_v,
-    cmd_data::cmd_type cmd_t_v,
-    std::size_t cmd_op_quan_v);
-
-bool check_cmd(
-    cmd_invoke_proxy_param& proxy_param,
-    cmd_data::cmd_type cmd_t_v,
-    std::size_t cmd_op_quan_v);
-```
-
-|形参|作用|
-|---|---|
-|`proxy_param`|提供当前命令信息和 `int_info_save`；失败时写入诊断|
-|`cmd_v`|显式传入的命令快照；`check_cmd` 不接收该参数，改用当前命令|
-|`cmd_t_v`|期望的命令类型；必须等于命令的 `type`|
-|`cmd_op_quan_v`|期望的操作数数量；必须等于 `cmd_sgl.content.size()`|
-
-返回：`true` 校验通过；`false` 失败。
-
-失败：不抛内核异常，失败原因写 `proxy_param.get_int_info_save()`。
-
-#### `check_cmd_op_ex` / `check_cmd_op` 形参说明
-
-```cpp
-bool check_cmd_op_ex(
-    cmd_invoke_proxy_param& proxy_param,
-    const rule_kit_cmd_sgl& cmd_v,
-    cmd_data::cmd_op_index cmd_op_index_v,
-    cmd_data::cmd_op_type cmd_op_t_v,
-    bool is_exec);
-
-bool check_cmd_op(
-    cmd_invoke_proxy_param& proxy_param,
-    cmd_data::cmd_op_index cmd_op_index_v,
-    cmd_data::cmd_op_type cmd_op_t_v,
-    bool is_exec);
-```
-
-|形参|作用|
-|---|---|
-|`proxy_param`|提供当前命令信息和错误写回|
-|`cmd_v`|显式命令；`check_cmd_op` 使用当前命令|
-|`cmd_op_index_v`|要检查的操作数下标，单位是操作数个数|
-|`cmd_op_t_v`|期望种类：`imm` / `var` / `cmd` / `both`|
-|`is_exec`|`true` 按执行态检查，`false` 按校验态检查|
-
-返回：`true` 匹配；`false` 不匹配或越界，失败写 `int_info`。
-
-#### 类型转换
-
-|接口签名|注释|
-|---|---|
-|**template<typename tgt_t> bool trans_raw_to_tgt(cmd_invoke_proxy_param& proxy_param, const std::span<data_t>& span_raw_bytes_v, tgt_t& res_save)**|把变量原始字节按目标类型 `tgt_t` 解释，结果写入 `res_save`。字节序为大端；`span_raw_bytes_v` 必须满足 `tgt_t` 所需的大小，否则返回 `false` 并写 `int_info`。典型用法：先从变量读取 raw bytes，再转成 `imm_target`/`var_target`/`cmd_target`。|
-|**template<typename tgt_t> bool trans_tgt_to_raw(cmd_invoke_proxy_param& proxy_param, const tgt_t& tgt_v, const std::span<data_t>& span_raw_bytes_save)**|把目标 `tgt_v` 编码成大端原始字节，写入 `span_raw_bytes_save`。输出 span 必须足够大；失败返回 `false` 并写 `int_info`。典型用法：写变量前把目标编码成 raw bytes。|
-
-#### `trans_raw_to_tgt` / `trans_tgt_to_raw` 形参说明
-
-|形参|作用|
-|---|---|
-|`proxy_param`|错误上下文；转换失败时写 `int_info`|
-|`tgt_t`|目标类型；通常是 `imm_target`、`var_target`、`cmd_target`、`cmd_op_single`|
-|`span_raw_bytes_v`|输入 raw bytes；至少要有目标类型所需的字节数|
-|`res_save`|输出目标；成功时被写入解析结果|
-|`tgt_v`|输入目标；按其字段编码|
-|`span_raw_bytes_save`|输出 raw bytes；至少要有目标类型所需的字节数|
-|`data_t`|`rule_var_base_t`（`std::byte`）|
-
-返回：`true` 转换成功；`false` 大小不足、类型不支持或字段非法；失败写 `int_info`。
-
-#### 操作数解析
-
-|接口签名|注释|
-|---|---|
-|**std::optional<std::reference_wrapper<const std::span<op_cont>>> get_op_parse_ex(cmd_invoke_proxy_param& proxy_param, const rule_kit_cmd_sgl& cmd_parse_v, const std::initializer_list<cmd_data::cmd_op_index>& op_parse_v, bool is_alloc_rc, bool is_incr_ref)**|按 `op_parse_v` 给出的操作数下标，逐个解析 `cmd_parse_v` 到内部 `op_cont_buf`。`is_alloc_rc=true` 时先只做资源分配；若 `cmd_parse_v` 引用当前 `proxy_param.get_cmd_info().get_cmd_sgl()`，会在分配后刷新命令视图，再进行第二轮解析。成功返回指向 `span_op_cont` 的引用；`span_op_cont.size()==op_parse_v.size()`。失败返回 `nullopt`；解析失败时写 `int_info`。`is_incr_ref` 控制目标引用是否递增。返回的 span 只能用到下一次 `get_op_parse*`/`shrink_to_fit`/`clear`。|
-|**std::optional<std::reference_wrapper<const std::span<op_cont>>> get_op_parse(cmd_invoke_proxy_param& proxy_param, const std::initializer_list<cmd_data::cmd_op_index>& op_parse_v, bool is_alloc_rc, bool is_incr_ref)**|使用当前命令（`proxy_param.get_cmd_info().get_cmd_sgl()`）调用 `get_op_parse_ex`。适合普通 handler 的“解析我关心的几个操作数”。|
-|**std::optional<std::reference_wrapper<const std::span<op_cont_span>>> get_op_cont_span(std::span<op_cont> op_parse_span_v)**|把 `get_op_parse` 得到的 `op_cont` 窗口投影到 `op_cont_span_buf`，用于写回/删除。成功返回 `span_op_cont_span` 的引用；失败返回 `nullopt`。只投影，不分配资源；容器扩容可能抛 `std::bad_alloc`。传入的 span 应来自当前 `get_op_parse`，不要用旧 span。|
-
-#### `get_op_parse_ex` / `get_op_parse` / `get_op_cont_span` 形参说明
-
-|形参|作用|
-|---|---|
-|`proxy_param`|当前 handler 参数；提供当前命令、`int_info_save` 和资源分配上下文|
-|`cmd_parse_v`|显式要解析的命令；`get_op_parse` 使用当前命令。只有它引用同一个 `proxy_param.get_cmd_info().get_cmd_sgl()` 对象时才会在 alloc 后自动刷新；传入副本不会自动更新。|
-|`op_parse_v`|要解析的操作数下标列表；顺序决定返回 span 的顺序|
-|`is_alloc_rc`|`true` 时对需要资源的操作数执行 `alloc`；`false` 只解析|
-|`is_incr_ref`|控制解析时目标引用是否递增；与 `is_alloc_rc` 一起传给资源分配|
-|`op_parse_span_v`|`get_op_parse` 返回的 `op_cont` 窗口；用于投影成 `op_span`|
-
-返回：
-
-- `get_op_parse_ex` / `get_op_parse`：`optional<reference_wrapper<const span<op_cont>>>`；
-- `get_op_cont_span`：`optional<reference_wrapper<const span<op_cont_span>>>`。
-
-失败：返回 `nullopt` 并写 `int_info`；`is_alloc_rc=true` 时资源分配失败也可能抛 `std::bad_alloc`；`get_op_cont_span` 的缓冲区扩容也可能抛 `std::bad_alloc`。
-
-#### 资源生命周期
-
-|接口签名|注释|
-|---|---|
-|**template<typename alloc_tgt_t> bool alloc(cmd_invoke_proxy_param& proxy_param, const alloc_tgt_t& alloc_tgt_v, bool is_incr_ref_ow, bool is_incr_ref_tgt)**|根据目标中的 ownership/index/type/begin/width 分配或增加资源引用。`is_incr_ref_ow=true` 时增加 ownership 引用，`is_incr_ref_tgt=true` 时增加目标引用；两者决定资源生命周期。成功 `true`，失败 `false` 并写 `int_info`。通常与 `dealloc` 成对使用。|
-|**template<typename dealloc_tgt_t> bool dealloc(cmd_invoke_proxy_param& proxy_param, const dealloc_tgt_t& dealloc_tgt_v)**|释放目标对应的资源引用；引用归零时销毁资源。成功 `true`，失败 `false` 并写 `int_info`。失败后可能已部分清理，不能假设完全未变；应按“放弃当前 rule”处理。|
-
-#### 写回
-
-|接口签名|注释|
-|---|---|
-|**bool write_op_cont_span(cmd_invoke_proxy_param& proxy_param, op_cont& write_tgt, op_cont& write_src)**|把 `write_src` 的投影结果写入 `write_tgt`。内部先做目标/宽度/类型校验，再写入；失败返回 `false` 并写 `int_info`，校验失败时目标不变。成功写入后，旧的 `span_op_cont`/`span_op_cont_span` 不得继续使用。|
-
-#### `alloc` / `dealloc` / `write_op_cont_span` 形参说明
-
-|形参|作用|
-|---|---|
-|`proxy_param`|当前 handler 参数；提供 `int_info_save` 和执行参数|
-|`alloc_tgt_v`|分配目标：变量/命令的 `handle_type/ownership/index/type/begin/width`|
-|`is_incr_ref_ow`|`true` 时增加 ownership 引用|
-|`is_incr_ref_tgt`|`true` 时增加目标引用|
-|`dealloc_tgt_v`|释放目标；按 handle_type/ownership/index 定位资源|
-|`write_tgt`|写回目标 `op_cont`；可写变量/命令目标，或 `op_del` 删除目标|
-|`write_src`|写来源 `op_cont`；变量/立即数/命令目标均可按矩阵处理；目标为 `op_del` 时不使用它|
-
-返回：三者都返回 `bool`；`false` 写 `int_info`。
-
-失败/异常：`dealloc` 失败可能已部分清理；`write` 先预检查再写；分配失败可能抛 `std::bad_alloc`。
-
-#### 回调设置
-
-|接口签名|注释|
-|---|---|
-|**void set_cb_int(const rule_kit_cmd_cb_int<alloc_rule_kit, user_outer>& cb_int_v)**|替换中断/执行结束回调。下一次 `run` 生效；传 `nullptr` 表示“执行结束时不回调并直接结束”。|
-|**void set_cb_err_rc(const rule_kit_cmd_cb_rc_err<alloc_rule_kit, user_outer>& cb_err_rc_v)**|替换资源/迭代器错误回调。错误时由回调决定是否置 `is_end`；传 `nullptr` 表示错误直接结束。|
-|**void set_cb_err(const rule_kit_cmd_cb_err<alloc_rule_kit, user_outer>& cb_err_v)**|替换执行错误回调。用于 `invalid_ip`/`invalid_cmd_type` 等 act 错误；传 `nullptr` 表示错误直接结束。|
-|**void set_cb_hook(const rule_kit_cmd_cb_hook<alloc_rule_kit, user_outer>& cb_hook_v)**|替换 hook。每次执行命令前后调用；返回 `pass`/`ip_change`/`exit`。传 `nullptr` 等价于 `pass`。|
-
-#### 回调 setter 形参说明
-
-|形参|作用|
-|---|---|
-|`cb_int_v`|中断/结束回调函数指针；可为 `nullptr`|
-|`cb_err_rc_v`|资源/迭代器错误回调；可为 `nullptr`|
-|`cb_err_v`|执行器错误回调；可为 `nullptr`|
-|`cb_hook_v`|hook 回调；可为 `nullptr`|
-
-返回：`void`。只替换回调，不执行、不分配存储。
-
-异常：不主动抛异常。
-
-#### 命令定义与存储
-
-|接口签名|注释|
-|---|---|
-|**void add_set_cmd_def(cmd_data::cmd_type cmd_t_v, const cmd_invoke_def& cmd_def_v)**|为命令类型 `cmd_t_v` 注册执行函数。`cmd_def_v` 必须是函数指针，签名为 `act_run_int<cmd_act, rule_int_info> (*)(act_run_param<cmd_act, outer_t>&)`，不能传 lambda（除非无捕获并显式转换）。同一类型重复注册会覆盖旧定义。|
-
-#### `add_set_cmd_def` 形参说明
-
-|形参|作用|
-|---|---|
-|`cmd_t_v`|命令类型键；执行时用它查 `cmd_def_set`|
-|`cmd_def_v`|执行函数指针；通常应为有效函数；传 `nullptr` 会让该命令类型没有可执行实现|
-
-返回：`void`。
-
-异常：不主动抛异常；注册表插入可能分配并抛 `std::bad_alloc` 等标准库异常。
-
-#### 存储写入
-
-|接口签名|注释|
-|---|---|
-|**bool add_set_cmd_set(cmd_data::cmd_mgr_index rc_cmd_index_v, cmd_data::cmd_index cmd_index_v, cmd_data::cmd_type cmd_type_v, cmd_data::cmd_op_index cmd_op_index_v, const std::initializer_list<cmd_data::cmd_op_single>& cmd_op_v)**|装载期接口：在 `rc_cmd_index_v` 资源实例的 `cmd_index_v` 位置写入命令，命令类型为 `cmd_type_v`，从 `cmd_op_index_v` 起写入初始化列表操作数。成功 `true`；失败 `false`。写入可能创建/扩容命令存储，旧 span/iterator 失效。|
-|**bool add_set_cmd_set(cmd_data::cmd_mgr_index rc_cmd_index_v, cmd_data::cmd_index cmd_index_v, cmd_data::cmd_type cmd_type_v, cmd_data::cmd_op_index cmd_op_index_v, std::span<const cmd_data::cmd_op_single> cmd_op_v)**|装载期接口；上述接口的 span 版本，适合操作数已在连续内存中的场景。语义、返回值和失效规则相同。|
-|**bool add_set_var_set(var_cont_data::var_mgr_index rc_var_index_v, var_cont_data::var_index var_index_v, var_cont_data::var_type var_type_v, var_cont_data::var_pos pos_begin_v, const std::span<rdata::rule_var_base_t>& span_write_v)**|装载期接口：在 `rc_var_index_v` 资源实例的 `var_index_v` 变量上，从 `pos_begin_v` 写入原始字节，变量类型为 `var_type_v`。成功 `true`；失败 `false`。写入可能扩容变量块，所有指向该变量的旧 span 失效。|
-
-#### `add_set_cmd_set` / `add_set_var_set` 形参说明
-
-|形参|作用|
-|---|---|
-|`rc_cmd_index_v`|命令资源实例编号|
-|`cmd_index_v`|实例内命令编号|
-|`cmd_type_v`|命令类型；决定执行时查哪个 handler|
-|`cmd_op_index_v`|操作数写入起点，单位是操作数个数|
-|`cmd_op_v`|操作数列表/span；元素为 `cmd_op_single`|
-|`rc_var_index_v`|变量资源实例编号|
-|`var_index_v`|实例内变量编号|
-|`var_type_v`|变量类型标签|
-|`pos_begin_v`|变量内写入起点，按字节|
-|`span_write_v`|要写入的 raw bytes；长度即写入宽度|
-
-返回：`true` 成功；`false` 失败。
-
-副作用：写入/扩容会使旧 iterator、`cmd_sgl`、`span` 失效；不返回具体错误码，失败只给 `bool`。
-
-异常：容器分配/扩容失败可能抛 `std::bad_alloc`。
-
-#### 执行
-
-|接口签名|注释|
-|---|---|
-|**void run(cmd_data::cmd_mgr_index rc_cmd_index_v, cmd_data::cmd_index cmd_index_v)**|从指定命令位置开始解释执行。返回 `void`；执行过程中的错误/中断通过回调 `is_end` 和 `int_info` 传递，不通过返回值。`run` 不捕获异常，`kernel_error_throw`/`std::bad_alloc` 会直接抛给调用者。|
-|**void resume(const cmd_invoke_act_ip& ip_v)**|从保存的 ip 继续执行，不清空调用栈。用于 `load` 后恢复或自定义暂停/恢复；错误仍走回调。若 ip 非法，actuator 会走错误回调。|
-
-#### `run` / `resume` 形参说明
-
-|形参|作用|
-|---|---|
-|`rc_cmd_index_v`|命令资源实例编号；与 `cmd_index_v` 组成起始 ip|
-|`cmd_index_v`|实例内命令编号；执行从这里开始|
-|`ip_v`|保存的 `run_ip`；`resume` 用它继续，不清栈|
-
-返回：`void`。
-
-失败/异常：执行错误通过回调 `is_end`/`int_info` 传递；`run`/`resume` 不捕获 `kernel_error_throw`、`std::bad_alloc` 等异常。
-
-#### `save` / `load` 形参说明
-
-|形参|作用|
-|---|---|
-|`ip_v`|要保存的 `run_ip`；由 `mgr_index + cmd_index` 组成|
-|`path_v`|文件路径；使用 `std::filesystem::path`|
-|`ip_v`（`load` 出参）|加载后写回恢复的 ip；成功才有效|
-
-返回：`true` 成功；`false` 失败。`save` 的具体序列化错误在 `rule_serialize` 层；`load` 失败会清空目标 rule。
-
-异常：路径/流异常可能以 `std::filesystem_error` 或 `std::ios_base::failure` 抛出。
+变量、命令、解析、写回等接口继承自 [rule 层](#rule-层)。下表列出门面补充的接口。
+
+#### 构造与状态访问
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`explicit rule_kit(user_t& user, const allocator_t& allocator = {})`** | — | 绑定宿主对象、分配器与本实例执行器。`user` 必须比门面存活更久。 |
+| **`get_user()`** | `user_t&` / `const user_t&` | 取得已绑定的宿主状态。常量门面使用常量重载。 |
+| **`get_state()`** | `rule_type&` / `const rule_type&` | 取得代表程序状态的基类引用。 |
+| **`get_callbacks()`** | `call_back_set&` | 设置或读取本实例的回调指针。 |
+| **`get_definitions() const noexcept`** | `const definition_map&` | 查看已有的指令定义。 |
+| **复制构造 / 移动构造 / `operator=`** | — | 禁用直接复制与移动；使用后文的状态转移接口。 |
+
+#### 静态配置与命令定义
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`register_instruction(type, handler)`** | `result<void>` | `type` 为查找 handler 用的命令类型编号。注册新定义或替换同编号定义，空指针返回错误。 |
+| **`unregister_instruction(type)`** | `void` | 从定义表移除指定命令类型。 |
+
+#### 静态执行控制
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`begin(position, ip, ended, clear_stack = true)`** | `void` | 按 `ip` 初始化调用方的 `position`。`ended` 为可写结束标志，`clear_stack` 决定是否先清栈。 |
+| **`step(position, ended)`** | `void` | 推进一次执行步骤，更新同一份位置与结束标志。 |
+| **`run(position, ip, clear_stack = true)`** | `void` | 从 `ip` 开始执行，结果位置保存在调用方的 `position` 中。 |
+| **`run(ip)`** | `position_type` | 从 `ip` 开始执行，默认清栈，按值返回最终位置。 |
+| **`resume(position)`** | `void` | 从调用方持有的执行位置继续，保留现有栈。 |
 
 #### 序列化
 
-|接口签名|注释|
-|---|---|
-|**bool save(const cmd_invoke_act_ip& ip_v, const std::filesystem::path& path_v)**|把变量、命令、调用栈和恢复 ip 保存到 `path_v`。成功 `true`；序列化失败 `false`（具体 `kernel_error` 在 `rule_serialize` 层产生，门面只返回布尔）。不接收裸 `std::ostream`；路径/流异常可能以 `std::filesystem_error`/`std::ios_base::failure` 抛出。|
-|**bool load(const std::filesystem::path& path_v, cmd_invoke_act_ip& ip_v)**|从 `path_v` 恢复变量、命令、栈和 ip。成功 `true` 并填充 `ip_v`；失败 `false` 并清空目标 `rule`，避免半恢复状态。不接收裸 `std::istream`；文件不存在/非普通文件/超限/CRC 错误都会失败。|
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`save(ip, version, output)`** | `result<void>` | `ip` 是要保存的绝对位置，`version` 是应用的 64 位版本号，`output` 为可定位的输出流。 |
+| **`load(input, version)`** | `result<ip_type>` | 从输入流校验并恢复状态，返回保存时的绝对位置。 |
+| **`save_file(ip, version, path)`** | `result<void>` | 写入 `std::filesystem::path` 指定的二进制文件。 |
+| **`load_file(path, version)`** | `result<ip_type>` | 从文件恢复，使用与流接口相同的版本校验和提交规则。 |
 
-#### 复制、收缩、清空
+加载成功后，用返回的 `ip` 建立新 `position`，调用 `set_ip` 后再 `resume`。保存格式和恢复步骤见 [序列化](#序列化)。
 
-|接口签名|注释|
-|---|---|
-|**void copy_from(const rule_kit& rule_kit_v)**|把同类型门面的变量、命令、调用栈、命令定义表、回调集合复制到当前门面。要求两者模板参数一致；复制后当前门面的旧 span/iterator 可能失效。不会复制外部 `user_outer` 状态。|
-|**void copy_to(rule_kit& rule_kit_v)**|把当前门面的变量、命令、栈、命令定义表、回调集合复制到目标门面，并让目标重建 `outer`/actuator 指向。目标对象必须已构造且类型一致；复制后双方旧 span/iterator 都可能失效。|
-|**void shrink_to_fit()**|收缩 `owner` 存储，并清空/释放两个操作数复用缓冲；所有旧 `span_op_cont`/`span_op_cont_span` 失效。适合批量执行结束后释放峰值容量。|
-|**void clear()**|清空变量、命令、调用栈和解析缓冲，但保留回调。清空后不能继续使用旧 ip/span/iterator；适合复用同一个门面重新装载程序。|
+#### 复制与移动
 
-#### `copy_from` / `copy_to` / `shrink_to_fit` / `clear` 说明
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`copy_from(const rule_kit& other)`** | `result<void>` | 从 `other` 深复制状态、指令定义和回调，保持目标用户引用及执行器绑定。 |
+| **`copy_to(rule_kit& other) const`** | `result<void>` | 把本实例的状态复制到目标 `other`，执行相同的分配器检查及提交规则。 |
+| **`move_from(rule_kit&& other)`** | `result<void>` | 从 `std::move(other)` 转入变量、命令、调用栈、指令定义和回调。成功后源的这些内容为空。 |
+| **`move_to(rule_kit& other)`** | `result<void>` | 将本实例的同一组内容转入已构造的目标 `other`，替换目标的原有内容。 |
 
-|接口|形参|返回|说明|
-|---|---|---|---|
-|`copy_from`|`rule_kit_v: const rule_kit&`|`void`|复制源门面的变量、命令、栈、定义和回调|
-|`copy_to`|`rule_kit_v: rule_kit&`|`void`|复制到目标，并重绑目标 outer/actuator|
-|`shrink_to_fit`|无|`void`|收缩 owner 存储并释放复用缓冲|
-|`clear`|无|`void`|清空存储、栈和解析缓冲，保留回调|
-
-异常：复制/收缩可能分配内存并抛 `std::bad_alloc`；`clear` 不主动抛异常。
+目标必须与源类型一致且分配器相等。复制和移动都使用目标原来绑定的宿主对象，因此回调函数会收到目标门面和目标用户状态。如果要继续执行，先按值保存绝对 `ip`，转移后在目标用新的 `position_type` 调用 `set_ip(ip)`，再用 `resume(position)` 保留已转入的调用栈。
 
 ### 门面数据结构
 
 #### rule_kit_cmd_param
 
-|成员|类型|注释|
+| 接口 | 返回类型 | 参数与行为 |
 |---|---|---|
-|**owner**|`rule_kit&`|当前门面引用。handler 内通过它调用 `check_*` / `get_op_parse` / `alloc` 等运行期接口；不要保存到 handler 外。|
-|**int_info_save**|`rule_int_info&`|诊断写回对象。所有带 `proxy_param` 的失败接口都会把错误阶段、`kernel_error`、变量/命令上下文写入这里；handler 失败后应读取并传播。|
-|**cmd_info**|`rule_kit_cmd_info<alloc, user_outer>`|当前命令信息，含 ip、命令管理器、命令视图；`check_cmd`/`get_op_parse` 的“当前命令”重载依赖它。`alloc/dealloc/write_op_cont_span/get_op_parse` 返回前会刷新其中的命令视图。|
+| **`rule_kit_cmd_param(machine, position, executing_ip) noexcept`** | 构造 | 执行器通常构造此对象。手工调用 handler 时传入已构造的门面、执行位置和当前指令的绝对位置引用。 |
 
-getter：
+##### 当前执行状态
 
-|接口签名|注释|
-|---|---|
-|**rule_kit& get_owner()**|当前门面；用于调用门面接口。|
-|**rule_int_info& get_int_info_save()**|诊断写回；失败后检查具体错误。|
-|**rule_kit_cmd_info& get_cmd_info()**|当前命令信息；用于取 ip/命令管理器/命令视图。|
-
-#### rule_kit_cmd_info
-
-|成员|类型|注释|
+| 接口 | 返回类型 | 参数与行为 |
 |---|---|---|
-|**cmd_ip**|`rule_kit_cmd_ip<alloc>`|当前命令 ip。用于日志、断点、跳转和 `save` 的恢复位置。|
-|**cmd_mgr**|`std::reference_wrapper<cmd_mgr>`|当前命令资源实例的管理器。保存的是可重绑定引用；接口内部重新解析命令时会更新它，不拥有管理器。|
-|**cmd_sgl**|`rule_kit_cmd_sgl`|当前命令视图值。包含命令类型引用和操作数 span；不是命令数据副本，仍可修改底层类型/操作数。`alloc/dealloc/write_op_cont_span/get_op_parse` 返回前会就地刷新该视图。|
+| **`get_machine()`** | `context_type&` | 取得当前 `rule_kit`。 |
+| **`get_user()`** | `user_t&` | 取得当前门面绑定的宿主对象。 |
+| **`get_position()`** | `position_type&` | 取得本次执行的位置，可通过 `set_ip` 请求重新定位。 |
+| **`get_ip() const`** | `const ip_type&` | 取得当前正在执行的绝对命令位置。 |
+| **`get_location(index) const`** | `operand_location` | 以执行中的命令与给定操作数下标生成绝对坐标。 |
+| **`get_command()`** | `result<command_view>` | 按当前执行身份获取命令视图，位置等待重新定位时报告错误。 |
 
-getter：
+##### 指令校验
 
-|接口签名|注释|
-|---|---|
-|**rule_kit_cmd_ip<alloc> get_cmd_ip()**|当前 ip；按值返回，可安全用于日志/比较。|
-|**cmd_mgr& get_cmd_mgr()**|当前命令管理器；用于读取命令存储。返回值来自可重绑定的 `reference_wrapper`。|
-|**rule_kit_cmd_sgl& get_cmd_sgl()**|当前命令视图；用于读取类型和操作数。扩容后应只通过该 getter 重新取得，旧的视图副本不会自动更新。|
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`check_command(type, minimum_operands)`** | `result<void>` | 校验当前命令类型和最低操作数数量。 |
+| **`check_operand(index, kind, exclude = false)`** | `result<void>` | 校验指定操作数。`exclude` 可反转种类匹配，`both` 仍校验下标。 |
 
-`rule_kit` 会在以下接口返回 handler 前，按 `cmd_ip` 重新解析命令管理器并覆盖 `cmd_sgl`：
+`get_ip()` 与 `get_location()` 表示正在执行的指令。调用 `get_position().set_ip(...)` 后，位置中的待定位目标仍须由执行器处理。上下文仅在该次指令调用或回调期间有效。
 
-```text
-alloc
-dealloc
-write_op_cont_span
-get_op_parse
-get_op_parse_ex（当前命令视图）
-```
+##### 动态解析
 
-因此 handler 不需要手动 refresh；但 `add_set_cmd_set` 没有 `cmd_invoke_proxy_param`，不会自动刷新，运行期应避免使用。
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`parse(index)`** | `result<parsed_operand>` | 按当前命令的操作数下标解析单项。 |
+| **`parse_operands(requests, output)`** | `result<std::span<parse_slot>>` | 按传入的绝对坐标解析，调用方提供结果槽。 |
+| **`parse_allocated(index, increase_owner = true, increase_record = true)`** | `result<parsed_operand>` | 同步准备当前指令的一项操作数，再解析。 |
+| **`parse_allocated_mul(requests, scratch, output)`** | `result<std::span<parse_slot>>` | 同步批量准备，并把解析结果写入调用方缓冲。 |
+
+##### 动态资源管理
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`allocate(target, increase_owner = true, increase_record = true)`** | `result<void>` | 按变量或命令目标准备资源，自动同步当前执行位置。 |
+| **`release(target)`** | `result<void>` | 释放目标所指资源并同步执行位置。 |
+
+##### 动态写回与删除
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`erase(target)`** | `result<write_report>` | 执行解析产生的删除请求，并同步当前位置。 |
+| **`write(target, source, scratch = {})`** | `result<write_report>` | 写入一对已解析操作数，必要时用调用方的字节暂存区。 |
+| **`write_mul(requests, scratch = {})`** | `result<std::size_t>` | 按坐标逐项写入，返回完成项数或失败诊断。 |
+
+##### 辅助结果构造
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`static fail(error failure)`** | `result_type` | 生成 `control::error` 指令结果，并保留原始诊断。 |
 
 #### rule_kit_cmd_res
 
-|成员|类型|注释|
+| 成员 | 含义 |
+|---|---|
+| action | 控制动作，默认 control::next |
+| target | 可选绝对 ip |
+| diagnostic | 可选 rule_vm::error |
+
+#### variable_view 与 command_view
+
+| 接口 | 视图 | 字段 |
 |---|---|---|
-|**res_t**|`rule_kit_int_t`|命令 handler 的执行结果。`next` 推进、`invoke` 跳转压栈、`invoke_end` 弹栈、`error`/`exit` 结束。|
-|**cmd_tgt_ip**|`std::optional<rule_kit_cmd_ip<alloc>>`|可选目标 ip。`invoke`/跳转类结果应填写；`next` 通常为 `nullopt`。|
+| `get_variable(owner, index, begin, width)` | `variable_view` | `owner`、`index`、类型引用 `type`、字节视图 `content`、引用计数快照 `references`。 |
+| `get_command(owner, index)` | `command_view` | 命令索引 `index`、类型引用 `type`、可写操作数视图 `content`。 |
 
-接口：
-
-|接口签名|注释|
-|---|---|
-|**rule_kit_int_t get_res_t()**|读取结果类型；actuator 根据它决定下一步。|
-|**std::optional<rule_kit_cmd_ip<alloc>> get_cmd_tgt_ip()**|读取目标 ip；`nullopt` 表示不显式跳转。|
-|**void set_res_t(rule_kit_int_t)**|设置结果类型；必须使用合法枚举值。|
-|**void set_cmd_tgt_ip(const std::optional<rule_kit_cmd_ip<alloc>>&)**|设置目标 ip；`invoke`/跳转时填写。|
-|**rule_kit_cmd_res()**|默认 `res_t = next`、`cmd_tgt_ip = nullopt`；适合普通“执行完继续”的 handler。|
-|**rule_kit_cmd_res(rule_kit_int_t, const std::optional<rule_kit_cmd_ip<alloc>>&)**|全参构造；适合跳转/结束类 handler。|
-
-#### rule_kit_var_read_info
-
-`get_var_cont_info` 成功时返回该对象。它是一份“当前变量的只读快照 + 内容视图”，不是变量所有权，也不会增加引用计数。
-
-|成员|类型|注释|
-|---|---|---|
-|**mgr_index**|`var_mgr_index`|变量所属的资源实例编号。调用方用它在多个变量资源池之间定位；读取时原样传入 `get_var_cont_info` 的 `mgr_index_v`。|
-|**index**|`var_index`|变量在该实例内的索引。与 `mgr_index` 一起唯一确定一个变量。|
-|**type**|`var_type&`|变量类型引用。它指向变量单例内部的类型字段，不是副本；变量被删除/重建后引用失效。用于判断内容宽度和解释原始字节。|
-|**begin**|`var_pos`|本次读取的起始位置，等于调用 `get_var_cont_info` 时传入的 `var_pos_begin_v`。用于把 `span_cont` 映射回变量坐标。|
-|**width**|`var_read_width`|本次请求的读取宽度，等于传入的 `read_width_v`。`span_cont.size()` 应与此值一致；若只需部分内容，可按此宽度切片。|
-|**ref**|`var_cont_data::var_ref`|变量当前的引用计数。`1` 通常表示只有资源池自身的引用；大于 `1` 表示还有其他 owner/目标引用。读取本身不会增加或减少它。|
-|**span_cont**|`std::span<rule_var_base_t>`|变量内容的视图，只覆盖 `[begin, begin + width)`。它直接指向变量存储，不是拷贝；任何写入、删除、扩容或 `clear` 都可能使其失效。类型本身不是 `const`，但普通读取场景应只读使用。|
-
-getter/setter：
-
-|接口签名|注释|
-|---|---|
-|**var_mgr_index get_mgr_index()**|读取资源实例编号；用于日志、错误上下文或再次定位变量。|
-|**var_index get_index()**|读取变量索引；与 `mgr_index` 组合定位。|
-|**var_type& get_type()**|读取变量类型；用于按类型解释 `span_cont`，不要长期保存该引用。|
-|**var_pos get_begin()**|读取本次读取的起始位置；用于把内容偏移换算回变量坐标。|
-|**var_read_width get_width()**|读取本次请求宽度；用于校验 `span_cont` 长度。|
-|**var_ref get_ref()**|读取当前引用计数。典型用法：在 `ref == 1` 时判断是否只有资源池持有；在 `ref > 1` 时避免误删共享变量。该值不是“本次读取的引用”，读取不会改变它。|
-|**std::span<rule_var_base_t> get_span_cont()**|读取变量内容视图；只能在本轮 handler 内使用，写入/删除/扩容后必须重新获取。|
-|**void set_ref(var_ref)**|仅供构造/恢复流程设置引用计数；普通调用方不应修改。|
-
-构造接口：
-
-|接口签名|注释|
-|---|---|
-|**rule_kit_var_read_info(var_mgr_index, var_index, var_type&, var_pos, var_read_width, var_ref, const std::span<rule_var_base_t>&)**|由 `get_var_cont_info` 内部构造；调用方通常不直接构造。|
-
-使用示例：
-
-```cpp
-auto var_info = kit.get_var_cont_info(param, mgr_index, var_index, begin, width);
-
-if (var_info.has_value() == false)
-{
-    // 失败原因已写入 param.get_int_info_save()
-    return;
-}
-
-var_cont_data::var_ref ref = var_info->get_ref();
-std::span<rule_kit::rule_kit_var_base> bytes = var_info->get_span_cont();
-
-// 只读使用 bytes；不要保存到下一次命令。
-```
-
-#### rule_kit_cmd_read_info
-
-`get_cmd_cont_info` 成功时返回该对象。它描述“某条命令的一段操作数”，并附带该命令当前的引用计数。
-
-|成员|类型|注释|
-|---|---|---|
-|**mgr_index**|`cmd_mgr_index`|命令所属的资源实例编号；用于在多个命令资源池之间定位。|
-|**index**|`cmd_index`|命令在该实例内的索引；与 `mgr_index` 唯一确定一条命令。|
-|**type**|`cmd_type&`|命令类型引用；指向命令类型字段，用于判断该命令应如何解释操作数。|
-|**begin**|`cmd_op_index`|本次读取的操作数起始下标，等于传入的 `cmd_op_begin_v`。|
-|**width**|`cmd_op_width`|本次读取的操作数数量，等于传入的 `read_width_v`。`span_cont.size()` 应与此值一致。|
-|**ref**|`std::size_t`|命令当前的引用计数。`1` 通常表示只有资源池自身持有；大于 `1` 表示仍有其他 owner/目标引用。读取本身不会改变它。|
-|**span_cont**|`std::span<cmd_op_single>`|命令操作数的视图，覆盖 `[begin, begin + width)`。它指向命令存储，不是拷贝；写入、删除、扩容后失效。类型本身不是 `const`，但普通读取场景应只读使用。|
-
-getter/setter：
-
-|接口签名|注释|
-|---|---|
-|**cmd_mgr_index get_mgr_index()**|读取命令资源实例编号；用于日志和再次定位。|
-|**cmd_index get_index()**|读取命令索引；与 `mgr_index` 组合定位。|
-|**cmd_type& get_type()**|读取命令类型；用于选择操作数解释方式，不要长期保存引用。|
-|**cmd_op_index get_begin()**|读取本次操作数起始下标。|
-|**cmd_op_width get_width()**|读取本次操作数数量；用于校验 `span_cont` 长度。|
-|**std::size_t get_ref()**|读取当前引用计数。用于判断命令是否仍被其他 owner/目标共享；读取不会增减引用。|
-|**std::span<cmd_op_single> get_span_cont()**|读取命令操作数视图；只能在本轮 handler 内使用。|
-|**void set_ref(std::size_t)**|仅供构造/恢复流程设置引用计数；普通调用方不应修改。|
-
-构造接口：
-
-|接口签名|注释|
-|---|---|
-|**rule_kit_cmd_read_info(cmd_mgr_index, cmd_index, cmd_type&, cmd_op_index, cmd_op_width, std::size_t, const std::span<cmd_op_single>&)**|由 `get_cmd_cont_info` 内部构造；调用方通常不直接构造。|
-
-使用示例：
-
-```cpp
-auto cmd_info = kit.get_cmd_cont_info(param, mgr_index, cmd_index, begin, width);
-
-if (cmd_info.has_value() == false)
-{
-    // 失败原因已写入 param.get_int_info_save()
-    return;
-}
-
-std::size_t ref = cmd_info->get_ref();
-std::span<rule_kit::rule_kit_cmd_op_sgl> ops = cmd_info->get_span_cont();
-
-// 可读取 ops；下一次存储修改后必须重新获取。
-```
+查询返回的视图借用内核存储。移动或删除记录后应重新取得视图。
 
 ### 操作数缓冲规则
 
-`get_op_parse_ex` / `get_op_parse`：
+| 对象 | 调用方保存 | 使用范围 |
+|---|---|---|
+| position | position_type | 控制执行与同步结构操作 |
+| 单项结果 | parsed_operand | 包装值拥有描述，内部视图借用实际存储 |
+| 批量结果 | std::span<parse_slot> | 有效输出前缀，纯解析失败清空本次输出槽 |
+| 批量准备 | std::span<preparation_slot> | 结构变化之前保存描述符 |
+| 重叠转换 | std::span<std::byte> | 大小和不重叠性由写入层校验 |
 
-1. 若 `op_parse_v.size()` 大于 `op_cont_buf.size()`，先 `resize`；
-2. 把解析结果写入 `op_cont_buf[0..N)`；
-3. 设置 `span_op_cont`；
-4. 返回 `std::reference_wrapper<const std::span<op_cont>>`。
-
-`get_op_cont_span`：
-
-1. 若请求数量大于 `op_cont_span_buf.size()`，先 `resize`；
-2. 把投影写入 `op_cont_span_buf[0..N)`；
-3. 设置 `span_op_cont_span`；
-4. 返回 `std::reference_wrapper<const std::span<op_cont_span>>`。
-
-失效表：
-
-|操作|影响|
-|---|---|
-|下一次 `get_op_parse*`|`span_op_cont` 内容被覆盖；若扩容，旧指针/span 全部失效|
-|下一次 `get_op_cont_span`|`span_op_cont_span` 内容被覆盖；若扩容，旧指针/span 全部失效|
-|`shrink_to_fit`|清空并释放两个缓冲，所有旧 span 失效|
-|`clear`|清空两个缓冲及 `span_stack`|
-|`add_set_cmd_set` / `add_set_var_set` / `del` / `run`|底层存储变化；`get_var_cont_info` / `get_cmd_cont_info` 的 span 可能失效|
-|下一次 `get_stack`|旧栈 span 被覆盖|
-
-正确使用顺序：
-
-```cpp
-auto op_parse = kit.get_op_parse(param, {0, 1}, false, false);
-
-if (op_parse.has_value() == false)
-    return;
-
-std::span<op_cont> ops = op_parse->get();
-auto op_span = kit.get_op_cont_span(ops);
-
-if (op_span.has_value() == false)
-    return;
-
-// 只在本轮 handler 内使用 ops / op_span
-```
-
-禁止：
-
-- 把 `span_op_cont`、`span_op_cont_span` 保存为成员；
-- 把 `get_op_parse` 返回值传到下一次命令；
-- 在下一次 `get_op_parse` 之后继续使用旧 span；
-- 在 `resize` 后继续使用旧指针。
+声明一个含两个 parse_slot 的数组即可接收两个操作数。一组缓冲能被下一次传给解析接口的调用覆盖，不同数组独立使用。原始数据的结构变化可能使两组结果同时失效。分配式批量解析的输出与描述符快照需要分开。
 
 ### 命令 handler 两种写法
 
 #### 直接 act handler
 
-```cpp
-using act_param_t = typename kit_t::owner_t::cmd_act_param;
-using act_res_t = typename kit_t::owner_t::cmd_act_res;
-
-static act_res_t cmd_handler(act_param_t& param)
-{
-    act_res_t res;
-    res.set_type(rule_kit::rule_kit_int_t::next);
-    return res;
-}
-
-kit.add_set_cmd_def(1, &cmd_handler);
-```
-
-`add_set_cmd_def` 接收的 `cmd_invoke_def` 就是 `owner_t::cmd_def_act`：
-
-```cpp
-using cmd_invoke_def = typename owner_t::cmd_def_act;
-```
+直接使用 actuator 时，定义表的元素按 act_concept.h 接收 act_data::act_run_param 并返回符合要求的 act_run_int，宿主自行提供回调集合、外部位置和组合状态。读取命令、修改当前位置及管理低层游标的责任随接口一起交给调用方。
 
 #### 门面 handler
 
-```cpp
-using param_t = typename kit_t::cmd_invoke_proxy_param;
-using res_t = rule_kit::rule_kit_cmd_res<alloc_t>;
-
-static res_t facade_handler(param_t& param)
-{
-    return res_t(rule_kit::rule_kit_int_t::next, std::nullopt);
-}
-
-static kit_t::cmd_invoke_res bridge(
-    typename kit_t::cmd_invoke_param& param)
-{
-    rule_kit::rule_kit_cmd_proxy_call<
-        alloc_t,
-        app_state> proxy(&facade_handler);
-
-    return proxy(param);
-}
-
-kit.add_set_cmd_def(1, &bridge);
-```
-
-`rule_kit_cmd_call` 是接收 `rule_kit_cmd_param&` 的函数指针；`rule_kit_cmd_proxy_call` 负责把它适配成 act 参数入口。
+rule_kit 接受 rule_kit_cmd_res_type (*)(rule_kit_cmd_param_type&)；call.get_machine() 访问门面，call.get_user() 访问业务状态，call.get_command() 取当前命令。可通过 call.fail 保留底层错误。以纯解析和同步写入实现的完整 mov 示例见 [demo_manual.cpp](example/demo_manual.cpp)。
 
 ## 回调参数
 
 ### 回调类型表
 
-|回调|函数指针签名|返回值|注释|
-|---|---|---|---|
-|**cb_int**|`void (*)(outer_t&, act_run_int_t, const rule_int_info&, rule_kit_cmd_ip<alloc>, std::optional<rule_kit_cmd_ip<alloc>>&, std::optional<rule_kit_cmd_sgl>, bool&)`|`void`|每条命令执行结束后调用。用于统计、调试、决定是否结束或改写目标 ip；不能通过返回值返回错误，必须操作 `is_end`/`ip_target`。|
-|**cb_err_rc**|`void (*)(outer_t&, kernel_error, rule_kit_cmd_ip<alloc>&, bool&)`|`void`|资源/迭代器错误时调用。`kernel_error` 说明资源错误类型；回调应记录上下文并决定是否置 `is_end`。|
-|**cb_err**|`void (*)(outer_t&, act_err_t, rule_kit_cmd_ip<alloc>&, bool&)`|`void`|执行器错误时调用。`act_err_t` 说明 ip/栈/命令类型错误；回调决定是否终止。|
-|**cb_hook**|`act_hook_t (*)(outer_t&, rule_kit_cmd_ip<alloc>&, std::optional<rule_kit_cmd_sgl>)`|`act_hook_t`|每条命令执行前调用。可返回 `pass` 继续、`ip_change` 使用修改后的 ip、`exit` 结束；不要返回未定义值。|
+| 回调 | 函数指针签名 | 参数与行为 |
+|---|---|---|
+| **`on_interrupt`** | `void (*)(rule_kit_cmd_param_type&, rule_kit_cmd_res_type&, bool&)` | 接收当前指令上下文和 handler 结果。可以调整该结果，通过最后一个引用参数决定是否结束。 |
+| **`on_error`** | `void (*)(rule_kit&, position_type&, execution_error, std::optional<kernel_error>, bool&)` | 接收门面、执行位置、执行错误及可选内核原因。最后一个引用参数为结束标志。 |
+| **`on_hook`** | `hook_action (*)(rule_kit_cmd_param_type&)` | 在 handler 前观察当前指令，返回 `pass`、`ip_change` 或 `exit`。 |
 
-### cb_int
+通过 `kit.get_callbacks()` 设置函数指针。
 
-```cpp
-void (*)(
-    outer_t& outer,
-    act_run_int_t result,
-    const rule_int_info& info,
-    rule_kit_cmd_ip<alloc> ip_current,
-    std::optional<rule_kit_cmd_ip<alloc>>& ip_target,
-    std::optional<rule_kit_cmd_sgl> cmd_sgl,
-    bool& is_end);
-```
+### on_interrupt
 
-| 参数 | 说明 |
-|---|---|
-| `outer` | 组合上下文。用 `outer.get_kit()` 访问门面，用 `outer.get_user()` 访问调用方状态；两个指针由 `rule` 持有，回调期间有效。 |
-| `result` | 本次命令的 `act_run_int_t` 结果（`next`/`invoke`/`invoke_end`/`error`/`exit`/`invalid`）。用于判断执行器接下来会推进、跳转还是结束。 |
-| `info` | 本次执行的 `rule_int_info`。包含诊断阶段、`kernel_error` 和变量/命令上下文；用于日志或按错误码分类。 |
-| `ip_current` | 当前命令的 ip，按值传入。表示刚刚执行完的命令位置，可用于记录断点/回溯。 |
-| `ip_target` | 可修改的目标 ip。若回调需要改变下一步位置，写入该 optional；不需要时保持原值。 |
-| `cmd_sgl` | 当前命令快照，可能为空。用于读取命令类型/操作数，不要保存到回调之外。 |
-| `is_end` | 执行终止标志。置 `true` 会让 actuator 结束主循环；置 `false` 允许继续。框架不在空回调时兜底，因此回调必须明确处理。 |
+可以读取或修改 action、target、diagnostic，并选择 ended。正常的 next/invoke 等结果继续交给执行器处理；默认遇到 handler 的 error 时结束本次执行。指令回调的 ip 保持当前正在执行的命令身份。
 
-返回 `void`。
+### on_error
 
-### cb_err_rc
+参数包含当前 rule_kit、外部执行位置、执行错误枚举、可选的内核原因与结束标志。同一个入口报告资源错误和查表、定位错误。宿主决定是否结束或修复当前位置，执行器没有默认的错误跳过行为。
 
-```cpp
-void (*)(
-    outer_t& outer,
-    kernel_error error,
-    rule_kit_cmd_ip<alloc>& ip,
-    bool& is_end);
-```
+### on_hook
 
-| 参数 | 说明 |
-|---|---|
-| `outer` | 组合上下文；可访问门面和用户状态。 |
-| `error` | 资源/迭代器错误码。表示哪个资源池、哪个实例/迭代器失败；可用于分类恢复。 |
-| `ip` | 出错时的执行 ip，可按引用修改。用于把执行位置改到恢复点。 |
-| `is_end` | 置 `true` 终止执行；置 `false` 允许继续（调用方必须确保状态可继续）。 |
-
-返回 `void`。
-
-### cb_err
-
-```cpp
-void (*)(
-    outer_t& outer,
-    act_err_t error,
-    rule_kit_cmd_ip<alloc>& ip,
-    bool& is_end);
-```
-
-| 参数 | 说明 |
-|---|---|
-| `outer` | 组合上下文；可访问门面和用户状态。 |
-| `error` | `act_err_t` 执行错误。常见值：`invalid_ip`、`invalid_ip_invoke`、`invalid_ip_stack`、`invalid_cmd_type`。 |
-| `ip` | 出错时的执行 ip，可按引用修改。 |
-| `is_end` | 置 `true` 终止；置 `false` 继续。 |
-
-返回 `void`。
-
-### cb_hook
-
-```cpp
-act_hook_t (*)(
-    outer_t& outer,
-    rule_kit_cmd_ip<alloc>& ip,
-    std::optional<rule_kit_cmd_sgl> cmd_sgl);
-```
-
-| 参数/返回值 | 说明 |
-|---|---|
-| `outer` | 组合上下文；可访问门面和用户状态。 |
-| `ip` | 当前执行 ip，可按引用修改。返回 `ip_change` 时使用修改后的值。 |
-| `cmd_sgl` | 即将执行的命令快照，可能为空；用于按命令类型决定 hook 行为。 |
-| 返回 `pass` | 不改变 ip，继续正常执行。 |
-| 返回 `ip_change` | 使用 hook 修改后的 `ip` 作为下一步位置。 |
-| 返回 `exit` | 立即结束执行。 |
+返回 pass、ip_change 或 exit。若 hook 可改变定义表或正在访问的命令，执行器在调用 handler 前重新确认位置和查表。修改跳转目标时通过 position.set_ip 设置。成功的重定位与目标 handler 的执行发生在不同的 step。
 
 ### 空回调
 
-- 命令定义不存在：`is_end = true`；
-- `cb_int` 为空：`is_end = true`；
-- `cb_err_rc` / `cb_err` 为空：`is_end = true`；
-- `cb_hook` 为空：`pass`。
+三种配置字段默认 `nullptr`，由门面适配器执行默认策略。可单独替换其中一个函数指针。
+
+### 直接使用执行器时的回调对象
+
+| 对象 | 接口 | 行为 |
+|---|---|---|
+| `act_run_param` | `act_run_param(position, outer)`；`get_position()`、`get_ip()`、`get_cmd_it()`、`get_data_outer()`；`set_ip(ip)`、`set_cmd_it(it)`、`set_data_outer(outer)` | 供底层 handler 或中断回调读取本次执行位置，并按需更新位置和宿主指针。 |
+| `act_run_int` | `act_run_int()`、`act_run_int(type, target)`、`act_run_int(type, current, target, info)`；`get_type()`、`get_ip_current()`、`get_ip_target()`、`get_info()`；`set_type(type)`、`set_ip_current(ip)`、`set_ip_target(target)`、`set_info(info)` | 保存底层 handler 的动作、当前绝对指令、可选跳转目标和附加信息。 |
+| `act_hook_param` | `act_hook_param(position, command, outer)`；`get_cmd_sgl()`、`get_position()`、`get_ip()`、`get_cmd_it()`、`get_data_outer()`；`set_ip(ip)`、`set_cmd_it(it)`、`set_data_outer(outer)` | 提供 hook 的执行位置和可选命令视图。 |
+| `act_err_param_base` | `act_err_param_base(error, position, outer)`；`get_error()`、`get_position()`、`get_ip()`、`get_data_outer()`；`set_error(error)`、`set_ip(ip)`、`set_data_outer(outer)` | 提供底层执行错误和对应的执行位置。 |
+| `act_err_param` | `act_err_param(error, cause, outer, position)`；`get_base()`、`get_error_outer()`、`get_position()`、`get_ip()`；`set_error(error)`、`set_ip(ip)` | 在基本执行错误之外，携带资源层的错误原因。 |
 
 ## 公开类型
 
-`rule_kit_public.h` 中的全部对外类型：
-
-|类型/常量|注释|
+| 用途 | rule_vm 中的名称 |
 |---|---|
-|**rule_kit_error**|`kernel_error` 别名|
-|**rule_kit_error_throw**|`kernel_error_throw` 别名|
-|**rule_kit_cmd_handle_type**|命令操作数 handle 类型|
-|**rule_kit_cmd_mgr_index**|命令资源实例索引|
-|**rule_kit_cmd_type**|命令类型|
-|**rule_kit_cmd_index**|命令索引|
-|**rule_kit_cmd_op_index**|命令操作数索引|
-|**rule_kit_var_handle_type**|变量操作数 handle 类型|
-|**rule_kit_var_mgr_index**|变量资源实例索引|
-|**rule_kit_var_type**|变量类型|
-|**rule_kit_var_index**|变量索引|
-|**rule_kit_var_pos_index**|变量位置|
-|**rule_kit_var_read_width**|变量读取宽度|
-|**rule_kit_var_base**|变量原始字节类型|
-|**rule_kit_imm_handle_type**|立即数 handle 类型|
-|**rule_kit_imm_tgt**|立即数目标|
-|**rule_kit_var_tgt**|变量目标|
-|**rule_kit_cmd_tgt**|命令目标|
-|**rule_kit_cmd_op_sgl**|单条操作数|
-|**rule_kit_int_info**|执行诊断上下文|
-|**rule_kit_int_t**|执行结果类型|
-|**rule_kit_var_read_info**|变量读取信息，包含 `ref`|
-|**rule_kit_cmd_read_info**|命令读取信息，包含 `ref`|
-|**rule_kit_act_err_t**|执行错误类型|
-|**rule_kit_act_hook_t**|hook 返回值类型|
-|**rule_kit_cmd_sgl**|单条命令|
-|**rule_kit_cmd_ip<alloc>**|执行 ip|
-|**rule_kit_cmd_info<alloc, user_outer>**|当前命令信息|
-|**rule_kit_cmd_param<alloc, user_outer>**|门面 handler 参数|
-|**rule_kit_cmd_res<alloc>**|门面 handler 结果|
-|**rule_kit_cmd_call<alloc, user_outer>**|门面 handler 函数指针|
-|**rule_kit_cmd_proxy_call<alloc, user_outer>**|门面 handler 到 act handler 的适配器|
-|**rule_kit_cmd_cb_int<alloc, user_outer>**|中断回调函数指针|
-|**rule_kit_cmd_cb_rc_err<alloc, user_outer>**|资源错误回调函数指针|
-|**rule_kit_cmd_cb_err<alloc, user_outer>**|执行错误回调函数指针|
-|**rule_kit_cmd_cb_hook<alloc, user_outer>**|hook 回调函数指针|
-|**rule_kit_cmd_cb_hook_t**|hook 返回值类型|
-|**rule_kit_outer<kit_t, user_outer_t>**|组合 outer|
-|**rule_kit_context<alloc, user_outer>**|`rule_kit` 门面|
-|**rule_kit_rule<alloc, user_outer>**|`rule` 组合引擎|
-|**rule_kit_cmd_var_base_type**|命令/变量原始字节类型|
-|**rule_kit_var_cmd_mgr_index**|命令-变量索引的 owner 部分|
-|**rule_kit_var_cmd_index**|命令-变量索引的 index 部分|
-|**rule_kit_var_cmd_type**|命令-变量索引的类型部分|
-|**rule_kit_var_cmd_begin_pos**|命令-变量索引的 begin 部分|
-|**rule_kit_cmd_op_width**|命令操作数宽度类型|
-|**rule_kit_imm_width_byte_max**|立即数最大字节宽度常量|
-|**rule_kit_raw_bytes_size_uint_8**|1 字节 raw 编码大小常量|
-|**rule_kit_raw_bytes_size_var_cmd_type**|变量/命令类型 raw 编码大小常量|
-|**rule_kit_raw_bytes_size_var_target**|变量目标 raw 编码大小常量|
-|**rule_kit_raw_bytes_size_cmd_target**|命令目标 raw 编码大小常量|
-|**rule_kit_raw_bytes_size_cmd_op**|完整操作数 raw 编码大小常量|
+| 操作数 | operand / immediate / immediate_kind / operand_kind |
+| 变量与命令目标 | variable_target / variable_mode / command_target / command_mode |
+| 绝对索引和标签 | owner_index / variable_index / command_index / operand_index / variable_type / command_type |
+| 查询视图 | variable_view / command_view |
+| 解析 | operand_location / parsed_operand / access_view / parse_slot / preparation_slot / allocation_request |
+| 分配与写入 | erase_target / write_request / write_plan / write_report |
+| 执行 | instruction_pointer / execution_position / control / hook_action / execution_error |
+| 错误 | result / error / error_cause / check_error / check_code / kernel_error |
+| 模块错误别名 | parse_error / preparation_error / allocation_error / write_error / resource_write_error / transform_error / codec_error |
+| 门面与处理器 | rule / rule_kit / rule_kit_cmd_param / rule_kit_cmd_res / storage_types |
+
+instruction_pointer 和 execution_position 采用默认分配器的类型；自定义分配器时用对应 rule_kit 的 ip_type 和 position_type。字节类型直接使用 std::byte。rule_vm::transform、rule_vm::codec 和 rule_vm::writing 可供独立组合。
 
 ## 序列化
 
+### 门面接口
+
+| 接口 | 返回类型 | 参数与行为 |
+|---|---|---|
+| **`save(ip, version, output)`** | `result<void>` | 写入可定位的输出流；`ip` 随调用栈保存。 |
+| **`save_file(ip, version, path)`** | `result<void>` | 通过文件路径保存同一格式的状态。 |
+| **`load(input, version)`** | `result<ip_type>` | 校验并恢复程序状态；成功返回文件中的绝对指令位置。 |
+| **`load_file(path, version)`** | `result<ip_type>` | 从文件加载同一格式的状态。 |
+
+指令函数指针、用户对象和回调代码不写入文件。加载前必须注册存档中出现的命令类型；外部版本由应用维护，应随业务指令/变量解释协议升级。示例使用 SNAPSHOT_VERSION=2，不等于所有应用都应使用 2。
+
+保存过程回填头部，需要可定位的输出流。save_file 直接写目标文件，不提供原子替换或防覆盖策略；发布示例会拒绝覆盖已经存在的演示输出路径，完成后清理演示文件。
+
+### 布局
+
+固定 48 字节头按大端顺序写入：
+
+| 偏移 | 长度 | 字段 |
+| --- | --- | --- |
+| 0 | 8 | 应用 external_version |
+| 8 | 4 | RVM2 标志 0x52564D32 |
+| 12 | 4 | header_size=48 |
+| 16 | 20 | operand、immediate、var_target、cmd_target、var_base 五个布局描述 |
+| 36 | 8 | payload 字节长度 |
+| 44 | 4 | payload 标准 CRC32 |
+
+payload 依次保存变量、命令、栈和当前 ip。变量的稀疏块和零长度块标记独立保留；命令操作数使用 1 字节 tag 加变长目标载荷，不是 transform 的固定 56 字节格式。栈记录只包含 owner/index，不保存迭代器和命令集指针。
+
+当前实现使用布局核对拒绝不匹配数据，不能由此推断所有 ABI/编译器组合可直接互换存档。CRC32 检查意外损坏，不是认证协议。旧 RVM1 不支持；早期独立 serialize 生成的非标准 CRC 文件需要重建或显式迁移。
+
+### 恢复执行
+
+1. 新建 rule_kit，绑定目标用户对象并注册所需指令。
+2. 加载并检查返回结果。门面在准备状态中读取和校验，失败不替换当前状态。
+3. 成功后丢弃旧的 span、引用及 position，用返回的绝对 ip 建立新的 position。
+4. 调用 resume，保留从文件恢复的调用栈。不要用默认清栈的 run 代替带栈继续。
+
+[demo_serialize.cpp](example/demo_serialize.cpp) 演示单步暂停后的文件恢复；开发回归还覆盖带调用栈的暂停/保存/加载/返回。成员 actuator 始终绑定目标门面，不从来源复制引用。
+
+校验涵盖版本、格式标志、布局、数量上限、截断、长度、CRC 和命令定义存在性。当前测试对有效存档的每个截断长度执行拒绝检查，并验证旧状态未改变；不能把 CRC 校验视为对任意恶意输入的完整安全证明。
+
 ### 模块
 
-|模块|注释|
+| 文件 | 职责 |
 |---|---|
-|**serialize_data_def.h**|公共限制、`result = std::expected<void, kernel_error>`|
-|**serialize_io.h**|大端流读写与 CRC32|
-|**serialize_header_data_def.h**|头部数据结构|
-|**serialize_header.h**|头部读写与布局校验|
-|**serialize_var_data_def.h**|变量段记录结构|
-|**serialize_var.h**|变量段读写|
-|**serialize_cmd_data_def.h**|指令段记录结构|
-|**serialize_cmd.h**|指令段读写与操作数转换|
-|**serialize_stack_data_def.h**|栈记录结构|
-|**serialize_stack.h**|调用栈与 ip 段读写|
-|**serialize_rule.h**|整体编排|
-|**serialize_file.h**|文件路径入口|
+| serialize_header.h | 固定文件头、版本和布局字段 |
+| serialize_var.h / serialize_cmd.h | 变量池 / 命令池 |
+| serialize_stack.h | 调用栈与当前绝对 ip |
+| serialize_io.h | 流式计数、原始数据读写、标准 CRC32 |
+| serialize_rule.h / serialize_file.h | 状态组合及文件入口 |
 
-### 文件布局
+每段数据定义与读写代码分开。段内读写不携带宿主的 handler 函数指针或用户对象。
 
-|区域|内容|
-|---|---|
-|**header**|magic `RVM1`、version、`sizeof` 布局、payload size、CRC32|
-|**var section**|变量 manager、变量、稀疏块|
-|**cmd section**|命令 manager、命令、操作数|
-|**stack + ip section**|调用栈和恢复 ip|
+### 底层序列化接口
 
-### 文件接口
-
-|接口签名|返回值|注释|
+| 接口 | 返回类型 | 参数与行为 |
 |---|---|---|
-|**template<typename rule_t> rule_serialize::result save_file(rule_t& rule_v, const typename rule_t::run_ip& ip_v, const std::filesystem::path& path_v)**|`std::expected<void, kernel_error>`|校验路径、检查普通文件、打开输出流，然后调用 `serialize_rule`。|
-|**template<typename rule_t> rule_serialize::result load_file(rule_t& rule_v, typename rule_t::run_ip& ip_out, const std::filesystem::path& path_v)**|`std::expected<void, kernel_error>`|校验路径/普通文件/大小，打开输入流，然后调用 `deserialize_rule`。|
-
-#### 文件接口形参说明
-
-|形参|作用|
-|---|---|
-|`rule_v`|要保存/恢复的 rule 对象|
-|`ip_v`|保存的起始 `run_ip`，由命令资源实例和命令编号组成|
-|`ip_out`|加载后写出的 `run_ip`；成功才有效|
-|`path_v`|目标/源文件路径；必须是普通文件|
-
-返回：`std::expected<void, kernel_error>`。成功 `has_value()==true`；失败 `error()` 是具体 `kernel_error`（magic/CRC/IO 等）。
-
-异常：路径/流异常可能以 `std::filesystem_error` / `std::ios_base::failure` 抛出。
-
-序列化不包含 `rule_engine` / `rule_kit`，通过 `rule_t` 的序列化类型别名解耦。
+| **`rule_serialize::make_layout<operand_t, imm_t, var_t, cmd_t, base_t>()`** | `serialize_layout` | 生成头部核对使用的五类布局描述。 |
+| **`rule_serialize::serialize_state(vars, cmds, stack, ip, version, layout, output)`** | `rule_serialize::result` | 把资源池、栈和绝对位置写到可定位的流。 |
+| **`rule_serialize::deserialize_state(vars, cmds, stack, ip, definitions, version, layout, input)`** | `rule_serialize::result` | 向传入的容器恢复状态，调用方负责提供目标存储。需要失败时保留旧状态时，请通过门面加载。 |
+| **`rule_serialize_file::save_file(vars, cmds, stack, ip, version, layout, path)`** | `rule_serialize::result` | 向指定路径保存状态。 |
+| **`rule_serialize_file::load_file(vars, cmds, stack, ip, definitions, version, layout, path)`** | `rule_serialize::result` | 从指定路径读取到调用方提供的容器。 |
 
 ## Example
 
@@ -2489,14 +1881,14 @@ act_hook_t (*)(
 `rule_desg` 不是内核的一部分，而是建立在
 
 ```cpp
-rule_kit::rule_kit_context<alloc_t, rule_desg>
+rule_vm::rule_kit<rule_design::execution_state, allocator_t>
 ```
 
 之上的**示例指令集 + 文本前端**。它的作用是证明：内核只提供操作数、变量/命令存储、执行和序列化，具体指令语义可以完全由调用方实现。
 
 |文件|职责|
 |---|---|
-|`example/rule_design/rule_design.h`|`rule_desg` 主体、指令实现、装载/执行/序列化包装|
+|`example/rule_design/rule_design.h`|`rule_desg` 主体、指令实现、装载/执行包装|
 |`example/rule_design/rule_design_alias.h`|`rule_desg_*` 类型别名|
 |`example/rule_design/rule_design_data_def.h`|指令/比较/计算枚举|
 |`example/rule_design/rule_design_text_parser.h`|文本解析|
@@ -2504,158 +1896,57 @@ rule_kit::rule_kit_context<alloc_t, rule_desg>
 |`example/rule_design/rule_design_error.h`|`rule_design_error` 与异常|
 |`example/rule_design/rule_design_text.h`|文本解析入口聚合|
 
-它自己就是 `rule_kit` 的 `user_outer`：
+宿主结构：
 
-```cpp
+~~~text
 rule_desg
-  ├─ kernel_rule_kit（rule_kit<alloc_t, rule_desg>）
-  ├─ 命令定义表
-  ├─ raw_buf
-  ├─ auto_alloc_set
-  ├─ error_state
-  └─ text_start_mgr / text_start_index
-```
+  ├─ allocator_
+  ├─ user_（execution_state，含诊断、步骤预算、解析槽、描述符与 scratch）
+  ├─ kernel_（rule_vm::rule_kit<execution_state, allocator_t>）
+  └─ entry_（绝对执行入口）
+~~~
 
-因此：
-
-- `rule_desg` 是 `user_outer`；
-- `kernel_rule_kit` 是它的执行门面；
-- 回调从 `outer.get_user()` 取回 `rule_desg`；
-- 指令实现通过 `rule_desg` 的成员函数访问 `rule_kit`。
+指令和回调从 call.get_user() 取得宿主状态。文本装载和业务语义位于 example/rule_design，核心库只包含执行机制。
 
 #### 指令集
 
-`rule_desg_cmd_def_type` 定义固定指令集：
+编号顺序沿用原项目：mov=0、cmp=1、jmp=2、call=3、ret=4、add=5、sub=6、mul=7、div=8、alloc=9、dealloc=10。
 
-|`cmd_type`|指令|操作数|语义|
-|---|---|---|---|
-|`mov`|移动/复制|2|把源写回目标；变量和命令都可作为目标|
-|`cmp`|比较|3|比较后两个操作数，把结果字节写入第一个变量目标|
-|`jmp`|跳转|3|目标、条件、比较结果；条件匹配时跳转|
-|`call`|调用|1|压栈并跳到目标|
-|`ret`|返回|0|弹栈；没有栈时结束|
-|`add`|加|3|`目标 = 左 + 右`|
-|`sub`|减|3|`目标 = 左 - 右`|
-|`mul`|乘|3|`目标 = 左 * 右`|
-|`div`|除|3|`目标 = 左 / 右`|
-|`alloc`|分配|1|分配变量或命令目标|
-|`dealloc`|释放|1|释放变量或命令目标|
+| 形式 | 语义 |
+| --- | --- |
+| mov dst,src | 同步写回；支持命令类型及操作数的自修改，目标不能是立即数 |
+| cmp flag,left,right | 比较结果写 flag 第一个字节 |
+| jmp target | 无条件跳转，解析器补充条件参数 |
+| jmp target,cond,flag | 满足 eq/gt/ge/lt/le/uncond 条件时跳转 |
+| call target | 保存调用方后继位置并跳转 |
+| ret | 返回调用者；空栈时结束 |
+| add/sub/mul/div dst,left,right | 以目标描述符 type 决定数字解释方式 |
+| alloc var owner:index:type:begin:width | 确保变量存储存在 |
+| alloc cmd owner:index:type:begin:width | 确保命令操作数区间存在 |
+| dealloc var owner:index | 释放变量/owner 引用 |
+| dealloc cmd owner:index | 释放命令记录/owner 引用 |
 
-计算类指令（`add/sub/mul/div`）的第一个操作数是目标变量；目标变量的 `var_type` 被解释为 `rule_desg_calc_type`：
+alloc/dealloc 还可表示 varptr、cmdptr 等模式，遵从解析器和内核的受支持目标规则。间接目标的存储内容必须正确；它们不是自动递归分配任意引用图的高级指针系统。
 
-```cpp
-enum class rule_desg_calc_type : std::uint8_t
-{
-    unsigned_integer,
-    signed_integer,
-    floating_point,
-    invalid,
-};
-```
+cmp 的结果编码为 eq=0、gt=1、lt=3、invalid=6；条件 ge=2、le=4、uncond=5。条件与比较结果是两个不同概念。数字数据由目标描述符的 type 决定：0 无符号整数、1 有符号整数、2 浮点。整数宽度为 1/2/4/8，浮点为 4/8，数据低字节在前。
 
-`cmp` 也使用第一个变量目标的 `var_type` 作为比较类型；结果写成一个字节的 `rule_desg_compare_type`。
+整数加减乘采用按目标宽度截断的模运算。除零返回运行错误并保持目标内容；最小有符号数除以 -1 按该位宽回绕，避免有符号溢出。浮点比较遇到 NaN 产生 invalid。长字节区间可以进行字典序比较；示例数字算术不接受任意类型化 span 作为数字。
+
+#### 自动分配与工作区
+
+`rule_desg` 是示例宿主组合器，`get_kernel()` 返回其 `rule_kit`。宿主的 execution_state 提供解析槽位、描述符快照与动态 scratch；这些内存不属于内核门面的隐式结果缓存。用户可直接写自己的 handler，采用不同工作区和指令语义。
+
+运行前只为必要的目标准备存储，已存在记录的 type 必须保留，防止模板刚写入的 add/mul 等类型被默认 type=0 覆盖。结构分配前快照当前操作数，分配后重新解析，避免跨 owner 搬迁使用旧命令 span。
+
+文本装载先解析、构建临时状态，然后通过 `get_kernel().copy_from(...)` 提交；语法、装载或版本验证失败不会先清掉旧程序。运行错误与执行位置通过 status().error/cause/location 报告。status().steps 可用于确认执行预算。
 
 #### 指令如何注册
 
-构造 `rule_desg` 时调用 `register_cmd_def()`：
-
-```cpp
-kernel_rule_kit.add_set_cmd_def(
-    static_cast<rule_kit::rule_kit_cmd_type>(
-        rule_desg_cmd_def_type::mov),
-    &rule_desg::cmd_act_entry<&rule_desg::cmd_mov>);
-```
-
-每个指令的实现是 `rule_desg` 的成员函数，接收：
-
-```cpp
-rule_kit::rule_kit_cmd_param<alloc_t, rule_desg>&
-```
-
-这层适配由 `cmd_entry` / `cmd_act_entry` 完成：
-
-```text
-规则定义（成员函数）
-        ↓ cmd_entry
-rule_kit_cmd_param&
-        ↓ cmd_act_entry / rule_kit_cmd_proxy_call
-act_run_param&
-        ↓ 注册到 rule_kit
-```
-
-`cmd_entry` 通过：
-
-```cpp
-param.get_owner()
-     .get_owner()
-     .get_actuator_()
-     .get_data_outer()
-     ->get_user()
-```
-
-取回当前 `rule_desg`，再调用 `(self.*member_fn)(param)`。
-
-因此：
-
-- 不需要 `std::function`；
-- 不需要全局单例；
-- 指令实现能访问当前 `rule_desg` 的 `kernel_rule_kit`、`raw_buf`、`error_state`。
+rule_desg 的构造函数按编号调用 register_instruction，把各编号注册到 dispatch。dispatch 读取当前命令的 type 与操作数数量，按语义处理 mov、算术、控制流或者资源操作。执行器只按编号查函数，编号和算术约定属于宿主。
 
 #### 指令实现如何操作内核
 
-以 `mov` 为例：
-
-```text
-check_cmd(param, mov, 2)
-→ 遍历两个操作数，ensure_alloc
-→ get_op_parse(param, {0, 1})
-→ write_op_cont_span(param, op[0], op[1])
-→ 返回 invoke_int::next
-```
-
-`mov` 不直接改内部字段，而是通过 `rule_kit` 的：
-
-- `check_cmd`；
-- `get_op_parse`；
-- `write_op_cont_span`；
-- `alloc` / `dealloc`。
-
-完成校验、解析和写回。
-
-其他指令遵循同一模式：
-
-|指令|使用的门面能力|
-|---|---|
-|`mov`|校验、解析、写回、自动分配|
-|`cmp`|校验、解析、投影、比较、写目标|
-|`jmp` / `call`|校验、解析、目标 ip、自动补齐跳转目标|
-|`ret`|校验、`invoke_end`|
-|`add/sub/mul/div`|校验、解析、投影、二进制计算、写目标|
-|`alloc/dealloc`|校验、`alloc` / `dealloc`|
-
-#### 自动分配
-
-`rule_desg` 在 handler 里对操作数做自动分配：
-
-```cpp
-ensure_alloc(param, op_v);
-```
-
-规则：
-
-- `var_val` / `var_ptr` 指向不存在的变量时，自动 `alloc`；
-- `cmd_val` / `cmd_ptr` 指向不存在的命令时，自动 `alloc`；
-- 跳转目标不存在时，`ensure_jump_target` 自动创建一个 `ret` 命令；
-- 自动创建的资源记录在 `auto_alloc_set`；
-- `release_auto_alloc()` 统一清理这些自动资源。
-
-这就是“写一条 `mov` 到不存在的变量/命令，运行时会自动生成目标”的来源。
-
-注意：
-
-- 自动分配只针对 `var_val/var_ptr`、`cmd_val/cmd_ptr`；
-- 手动 `alloc` 或 `add_set_*` 创建的资源不进入自动账本；
-- `release_auto_alloc` 不清理手动资源。
+mov 用 call.location 获取坐标，经准备与解析将源和目标交给 call.write。算术用字节视图，按目标类型和宽度读值，校验后写回。call/ret 以 control::invoke / invoke_end 表达。不同命令的工作区由 execution_state 提供，结构分配前保留描述符，分配后再解析。
 
 #### 文本前端
 
@@ -2675,8 +1966,8 @@ ensure_alloc(param, op_v);
   ↓ parser
 text_program（变量块、命令块、变量、命令、start）
   ↓ load_text 装载
-rule_desg 的 var_set / cmd_set
-  ↓ add_set_var / add_set_cmd
+临时 rule_desg 的变量池和命令池
+  ↓ add_variable / add_command 和 copy_from 提交
 内核变量/命令
 ```
 
@@ -2709,7 +2000,7 @@ start defcmd 0
 |`var_self` / `var_tgt` / `var_val` / `var_ptr` / `var_del`|变量 handle|
 |`cmd_self` / `cmd_tgt` / `cmd_val` / `cmd_ptr` / `cmd_del`|命令 handle|
 
-`load_text` 会先 `clear()` 当前实例，再按 `text_program` 重新创建资源块、写变量、写命令，并记录 `text_start_mgr/text_start_index`。
+load_text 解析后建立临时状态，创建资源块、变量与命令。成功后提交并更新 entry_，语法或装载失败时保留旧程序。
 
 `load_text_file` 额外处理：
 
@@ -2719,122 +2010,51 @@ start defcmd 0
 - UTF-8 校验；
 - 文件流错误。
 
+
+
+##### 文本与运行预算
+
+| 项目 | 示例宿主默认值 |
+| --- | --- |
+| 输入文本/文本文件 | 1 MiB |
+| 单个声明或隐藏字符串补零宽度 | 16 MiB |
+| 声明变量和隐藏字符串的累计内容 | 64 MiB |
+| 单个运行期目标 width | 1 Mi（变量为字节，命令为操作数数） |
+| 单轮运行累计准备工作量 | 64 Mi，按请求 width 累加 |
+| 单轮 handler 步数 | 100000，可 set_step_limit 调整 |
+| 重叠写入 scratch | 按所需编码长度准备，拒绝超过 64 MiB |
+
+预算是示例策略，不是内核通用沙箱或完整内存配额。容器、描述符、临时状态和分配器元数据另占内存；批量操作和预算失败可能保留此前成功的结构准备。处理不可信程序时由宿主选择进程隔离与更合适的资源策略。
+
 #### 错误与回调
 
-`rule_desg` 的 4 个回调是固定策略：
+load_text 和 load_text_file 返回 bool，并通过 text_error 提供行列、错误码和消息。运行通过 status() 查 error、cause、location 和 steps。示例 hook 应用步数预算，错误回调终止执行并保留用于诊断的坐标。
 
-|回调|行为|
-|---|---|
-|`call_back_int`|不结束，继续执行|
-|`call_back_error_rc`|`is_end = true`|
-|`call_back_error`|`is_end = true`|
-|`call_back_hook`|`pass`|
+#### 序列化、复制与移动
 
-指令内部失败通过：
-
-```cpp
-fail_invoke(...) / fail_bool(...)
-```
-
-写入 `error_state`，并返回：
-
-- `invoke_int::error`（执行期）；
-- `false`（同步接口）。
-
-对外查询：
-
-```cpp
-vm.get_error();
-vm.has_error();
-```
-
-`rule_design_error_throw` 用于不可恢复/包装后的异常；它不是 `std::exception` 子类。
-
-#### 序列化与复制
-
-`rule_desg` 不自己实现序列化，它把工作交给 `kernel_rule_kit`：
-
-|`rule_desg` 接口|底层|
-|---|---|
-|`save`|`kernel_rule_kit.get_owner()` + `serialize_rule`|
-|`load`|`deserialize_rule`|
-|`save_file`|`kernel_rule_kit.save`|
-|`load_file`|`kernel_rule_kit.load`|
-|`resume`|`kernel_rule_kit.resume`|
-|`copy_from` / `copy_to`|`kernel_rule_kit.copy_from` / `copy_to`|
-
-因此保存的是：
-
-```text
-header + var + cmd + stack/ip + CRC32
-```
-
-而不是“只保存文本源”。
+通过 vm.get_kernel() 调用 save/save_file 和 load/load_file。加载到另一个实例后，从返回 ip 建立 position，再调用 resume；示例的构造会预先注册其业务指令。`rule_desg` 的复制和移动接口也处理文本入口，目标继续使用自己的宿主对象。示例的移动源可通过 `load_text` 或 `load_text_file` 重新装载。
 
 #### 这一层为什么这样设计
 
-`rule_desg` 的目标不是做完整语言，而是示范：
-
-1. **如何定义 cmd_type**：用枚举而不是内核固定值；
-2. **如何注册 handler**：函数指针 + 代理，不用 `std::function`；
-3. **如何把文本变成操作数**：parser 生成 `cmd_op_single`，再交给内核；
-4. **如何自动分配**：在 handler 中按 `handle_type` 补资源；
-5. **如何实现自修改/代码生成**：用 `mov` 写变量/命令；
-6. **如何序列化**：直接复用内核的完整状态保存；
-7. **如何隔离错误**：内核错误码与 `rule_design_error` 分层。
-
-它仍然遵守内核的边界：
-
-- 不改变 `rule_kit` 门面；
-- 不向内核增加指令分派 map；
-- 指令语义全部在 `rule_desg` 的 handler 中；
-- 文本语法只在示例层。
+文本标签、算术数据解释、预算和具体指令编号都由示例决定。宿主也可只使用 src/rule_kit.h、自行装载命令并编写 handler。example 展示如何把这些能力组合为一门小语言。
 
 ### 使用示例：接入 rule_desg
 
-`rule_desg` 是建立在
+引用 [example/rule_design.h](example/rule_design.h)，构造 rule_design::rule_desg<>。CMake 宿主可链接 rule_vm::rule_vm_example。文本装载接收调用方的 text_error，成功后使用 run_start，手工指定入口也可用 run(ip)。
 
-```cpp
-rule_kit::rule_kit_context<alloc_t, rule_desg>
-```
-
-之上的示例指令集，提供：
-
-```text
-mov cmp
-jmp call ret
-add sub mul div
-alloc dealloc
-```
-
-以及文本装载、自动分配、序列化和恢复。
-
-下面所有示例都使用：
-
-```cpp
-#include "rule_design.h"
-
-namespace desg = rule_design;
-using alloc_t = std::allocator<int>;
-```
+下面代码与仓库内实际参与构建的示例一致。相对 include 按各示例文件的位置书写，复制到其他位置时相应调整。
 
 #### 示例 1：文本程序装载与运行
 
-```cpp
-#include <cstdio>
-#include <memory>
-#include <string_view>
-#include "rule_design.h"
+按 defvar、defcmd 和 start 装载，mov 将 a 设为 42，add 加 1，最后读得 43。
 
-namespace desg = rule_design;
-using alloc_t = std::allocator<int>;
+~~~cpp
+#include "demo_common.h"
 
 int main()
 {
-    desg::rule_desg<> vm;
-    desg::rule_desg_text_error<alloc_t> error_v;
-
-    constexpr std::string_view source_v = R"(
+	rule_vm_demo::machine vm;
+	constexpr std::string_view source = R"(
 defvar 0 {
     var a 0:0:0:0:8 = 6
 }
@@ -2847,121 +2067,93 @@ defcmd 0 {
 
 start defcmd 0
 )";
+	if (!rule_vm_demo::load(vm, source) || !vm.run_start())
+		return 1;
+	const std::optional<std::uint64_t> value = rule_vm_demo::read_qword(vm, 0, 0);
 
-    if (vm.load_text(source_v, error_v) == false)
-    {
-        std::printf(
-            "load_text failed: %zu:%zu %s\n",
-            error_v.line,
-            error_v.column,
-            error_v.message.c_str());
-        return 1;
-    }
-
-    vm.run_start();
-    return 0;
+	return rule_vm_demo::expect("basic_text_program", value.has_value() && *value == 43) ? 0 : 1;
 }
-```
+~~~
 
-说明：
-
-- `defvar` 定义变量池和初始变量；
-- `defcmd` 定义命令块；
-- `start defcmd 0` 指定文本入口；
-- `load_text` 解析并装载，失败时填写 `line/column/code/message`；
-- `run_start` 从文本入口执行。
-
-如果程序在文件里，可以改用：
-
-```cpp
-desg::rule_desg_text_error<alloc_t> error_v;
-if (vm.load_text_file("program.rule", error_v) == false)
-    return 1;
-
-vm.run_start();
-```
+对应文件：[example/demo_basic.cpp](example/demo_basic.cpp)。
 
 #### 示例 2：C++ 直接构造类汇编程序
 
-不经过文本 parser，也可以直接写入变量和命令：
+直接构造 rule_kit 并注册 mov handler。构建变量和两个操作数组成的命令，以宿主数组保存解析结果和 scratch，最终验证 42。
 
-```cpp
+~~~cpp
+#include "../src/rule_kit.h"
 #include <array>
-#include <cstdint>
-#include <span>
-#include "rule_design.h"
+#include <iostream>
 
-namespace desg = rule_design;
-
-static std::array<desg::rule_desg_var_base, 8> make_qword(std::uint64_t value_v)
+struct application
 {
-    std::array<desg::rule_desg_var_base, 8> bytes{};
+public:
+	std::array<rule_vm::parse_slot, 2> parsed;
+	std::array<std::byte, 64> scratch{};
+};
+using machine = rule_vm::rule_kit<application>;
 
-    for (std::size_t i = 0; i < bytes.size(); i++)
-        bytes[i] = static_cast<desg::rule_desg_var_base>((value_v >> (i * 8)) & 0xff);
+static machine::rule_kit_cmd_res_type move(machine::rule_kit_cmd_param_type& call)
+{
+	const std::array<rule_vm::operand_location, 2> requests{call.get_location(0), call.get_location(1)};
+	application& storage = call.get_user();
 
-    return bytes;
+	rule_vm::result<std::span<rule_vm::parse_slot>> parsed = call.parse_operands(requests, storage.parsed);
+
+	if (parsed.has_value() == false)
+		return call.fail(parsed.error());
+
+	rule_vm::result<rule_vm::write_report> written = call.write(*storage.parsed[0], *storage.parsed[1], storage.scratch);
+
+	if (written.has_value() == false)
+		return call.fail(written.error());
+
+	return {};
 }
 
 int main()
 {
-    desg::rule_desg<> vm;
+	application app;
+	machine vm(app);
+	std::array<std::byte, 8> destination{};
+	std::array<std::byte, 8> immediate_data{};
 
-    // var 0:0，8 字节
-    std::array<desg::rule_desg_var_base, 8> data{};
-    vm.add_set_var(0, 0, 0, 0, std::span<desg::rule_desg_var_base>(data));
+	immediate_data[0] = std::byte{42};
 
-    // 指令 0:0 = mov var_val(0:0), imm.qword(42)
-    const std::array<desg::rule_desg_var_base, rule_cmd_data_def::imm_width_byte_max>
-        imm_data = make_qword(42);
+	const std::array<rule_vm::operand, 2> operands{
+	    rule_vm::variable_target(rule_vm::variable_mode::var_val, 0, 7, 0, 0, 8),
+	    rule_vm::immediate(rule_vm::immediate_kind::qword, immediate_data)};
 
-    vm.add_set_cmd
-    (
-        0, 0,
-        desg::rule_desg_cmd_def_type::mov,
-        0,
-        {
-            desg::rule_desg_op(
-                desg::rule_desg_op_var(
-                    desg::rule_desg_var_op_type::var_val,
-                    0, 0, 0, 0, 8)),
-            desg::rule_desg_op(
-                desg::rule_desg_op_imm(
-                    desg::rule_desg_imm_op_type::qword,
-                    imm_data)),
-        }
-    );
+	if (vm.register_instruction(1, &move).has_value() == false || vm.add_variable(0, 7, 0, 0, destination).has_value() == false || vm.add_command(0, 0, 1, operands).has_value() == false)
+		return 1;
 
-    vm.run(0, 0);
-    return 0;
+	machine::position_type position = vm.run({0, 0});
+	rule_vm::result<rule_vm::variable_view> value = vm.get_variable(0, 7, 0, 8);
+
+	if (value.has_value() == false)
+		return 1;
+
+	std::cout << "destination[0] = " << std::to_integer<unsigned>(value->content[0]) << '\n';
+	std::cout << "last command = " << position.get_ip().index << '\n';
+
+	return value->content[0] == std::byte{42} ? 0 : 1;
 }
-```
+~~~
 
-这里的编号就是绝对索引：
-
-```text
-变量：mgr=0, index=0
-命令：mgr=0, index=0
-```
-
-`add_set_cmd` 不会经过文本 parser，直接构造 `cmd_op_single`。
+对应文件：[example/demo_manual.cpp](example/demo_manual.cpp)。
 
 #### 示例 3：自修改
 
-下面程序先用 `mov` 改写第 3 条命令，再 `jmp` 到被改写后的命令：
+把命令 2 的操作数复制到已有命令 3，再跳转到 3。它原本写 99，改写后写 7。
 
-```cpp
-#include "rule_design.h"
-
-namespace desg = rule_design;
-using alloc_t = std::allocator<int>;
+~~~cpp
+#include "demo_common.h"
 
 int main()
 {
-    desg::rule_desg<> vm;
-    desg::rule_desg_text_error<alloc_t> error_v;
-
-    constexpr std::string_view source_v = R"(
+	rule_vm_demo::machine vm;
+	constexpr std::string_view source = R"(
 defvar 0 {
     var a 0:0:0:0:8
 }
@@ -2976,49 +2168,27 @@ defcmd 0 {
 
 start defcmd 0
 )";
+	if (!rule_vm_demo::load(vm, source) || !vm.run_start())
+		return 1;
+	const std::optional<std::uint64_t> value = rule_vm_demo::read_qword(vm, 0, 0);
 
-    if (vm.load_text(source_v, error_v) == false)
-        return 1;
-
-    vm.run_start();
-    return 0;
+	return rule_vm_demo::expect("self_modify_command", value.has_value() && *value == 7) ? 0 : 1;
 }
-```
+~~~
 
-执行过程：
-
-```text
-mov c(0:3...), c(0:2...)  把命令 2 的两个操作数复制到命令 3
-jmp c(0:3...)             跳到命令 3
-命令 3 现在变成 mov a,7
-mov a,99                  不会继续覆盖它
-```
-
-因此最终 `a == 7`，而不是 `99`。
-
-关键点：
-
-- `c(...)` 是命令目标；
-- `mov` 的目标、源都可以是命令操作数；
-- 改写命令后，后续取指会看到新内容；
-- 通过 `alloc` / `write_op_cont_span` 修改当前命令后，应重新从 `cmd_info` 取 `cmd_sgl`；已保存的旧副本和旧 `op_cont` 不会更新；运行期不要用 `add_set_cmd_set`。
+对应文件：[example/demo_self_modify.cpp](example/demo_self_modify.cpp)。
 
 #### 示例 4：指令自动生成
 
-下面的 `mov` 目标是一个尚不存在的命令 10；`rule_desg` 会为它自动分配命令：
+把模板命令的两个操作数写入原本不存在的命令 10，再跳转执行。结果为 5。
 
-```cpp
-#include "rule_design.h"
-
-namespace desg = rule_design;
-using alloc_t = std::allocator<int>;
+~~~cpp
+#include "demo_common.h"
 
 int main()
 {
-    desg::rule_desg<> vm;
-    desg::rule_desg_text_error<alloc_t> error_v;
-
-    constexpr std::string_view source_v = R"(
+	rule_vm_demo::machine vm;
+	constexpr std::string_view source = R"(
 defvar 0 {
     var a 0:0:0:0:8
 }
@@ -3032,205 +2202,143 @@ defcmd 0 {
 
 start defcmd 0
 )";
+	if (!rule_vm_demo::load(vm, source) || !vm.run_start())
+		return 1;
+	const std::optional<std::uint64_t> value = rule_vm_demo::read_qword(vm, 0, 0);
 
-    if (vm.load_text(source_v, error_v) == false)
-        return 1;
-
-    vm.run_start();
-    return 0;
+	return rule_vm_demo::expect("generated_command", value.has_value() && *value == 5 && vm.get_kernel().get_command(0, 10).has_value()) ? 0 : 1;
 }
-```
+~~~
 
-这里发生的是：
-
-```text
-命令 10 原本不存在
-        ↓ mov 目标触发自动分配
-命令 10 = 命令 2 的副本
-        ↓ jmp c(0:10...)
-执行生成的命令 10
-        ↓ 命令 10 执行 mov a,5
-a == 5
-```
-
-也可以显式分配：
-
-```text
-alloc cmd 0:10:4:0:0
-```
-
-`alloc cmd` 创建命令资源；之后 `mov c(...)` 写入它，`jmp c(cmd_tgt:0:10...)` 跳转。
+对应文件：[example/demo_codegen.cpp](example/demo_codegen.cpp)。
 
 #### 示例 5：序列化、现场保存与恢复
 
-```cpp
-#include <cstdio>
-#include <memory>
-#include "rule_design.h"
+执行第一条指令后暂停，保存外部位置的绝对 ip，从文件加载到另一个实例，再建立新的 position 继续。
 
-namespace desg = rule_design;
-using alloc_t = std::allocator<int>;
+~~~cpp
+#include "demo_common.h"
+
+int main(int argc, char** argv)
+{
+	rule_vm_demo::machine origin, restored;
+	constexpr std::string_view source = R"(
+defvar 0 {
+ var a 0:0:0:0:8
+}
+defcmd 0 {
+ mov a, 42
+ ret
+}
+start defcmd 0
+)";
+	if (!rule_vm_demo::load(origin, source))
+		return 1;
+	rule_vm_demo::machine::position_type position;
+	bool ended = false;
+
+	origin.get_kernel().begin(position, origin.entry(), ended);
+
+	origin.get_kernel().step(position, ended);
+
+	if (ended)
+		return 1;
+	const std::filesystem::path path = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::current_path() / "rule_vm_new_demo_state.rvm";
+
+	if (std::filesystem::exists(path))
+		return 2;
+	if (!origin.get_kernel().save_file(position.get_ip(), rule_design::SNAPSHOT_VERSION, path))
+		return 3;
+	rule_vm::result<rule_vm_demo::machine::ip_type> loaded = restored.get_kernel().load_file(path, rule_design::SNAPSHOT_VERSION);
+	std::error_code cleanup;
+
+	std::filesystem::remove(path, cleanup);
+
+	if (!loaded || cleanup)
+		return 4;
+	position = {};
+
+	position.set_ip(*loaded);
+
+	if (!restored.resume(position))
+		return 5;
+	return rule_vm_demo::expect("save_load_resume", rule_vm_demo::read_qword(restored, 0, 0) == 42) ? 0 : 1;
+}
+~~~
+
+对应文件：[example/demo_serialize.cpp](example/demo_serialize.cpp)。
+
+#### 示例 6：快照复制与移动
+
+先用 `copy_to` 复制已装载状态并执行副本。副本结果为 42，原对象仍为 0。再用 `move_to` 把副本转入第三个实例，第三个实例用同一个入口执行，移出的副本命令池为空。
+
+~~~cpp
+#include "demo_common.h"
 
 int main()
 {
-    desg::rule_desg<> origin;
-    desg::rule_desg_text_error<alloc_t> error_v;
-
-    constexpr std::string_view source_v = R"(
+	rule_vm_demo::machine origin, clone, moved;
+	constexpr std::string_view source = R"(
 defvar 0 {
-    var a 0:0:0:0:8
+ var a 0:0:0:0:8
 }
-
 defcmd 0 {
-    mov a, 42
-    ret
+ mov a, 42
+ ret
 }
-
 start defcmd 0
 )";
+	if (!rule_vm_demo::load(origin, source) || !origin.copy_to(clone) || !clone.run_start())
+		return 1;
 
-    if (origin.load_text(source_v, error_v) == false)
-        return 1;
+	const bool copied = rule_vm_demo::expect("copy_snapshot", rule_vm_demo::read_qword(clone, 0, 0) == 42 && rule_vm_demo::read_qword(origin, 0, 0) == 0);
 
-    origin.run_start();
+	if (!clone.move_to(moved) || !moved.run_start())
+		return 1;
 
-    // 1. 保存到文件
-    if (origin.save_file("vm_state.rvm", 0, 0) == false)
-        return 1;
+	const bool transferred = rule_vm_demo::expect("move_snapshot", rule_vm_demo::read_qword(moved, 0, 0) == 42 && clone.get_kernel().get_commands().empty());
 
-    // 2. 从文件恢复
-    desg::rule_desg<> restored;
-    desg::rule_desg_cmd_mgr_index mgr_index_v = 0;
-    desg::rule_desg_cmd_index cmd_index_v = 0;
-
-    if (restored.load_file("vm_state.rvm", mgr_index_v, cmd_index_v) == false)
-        return 1;
-
-    // 3. 从保存的 ip 继续
-    restored.resume(mgr_index_v, cmd_index_v);
-    return 0;
+	return copied && transferred ? 0 : 1;
 }
-```
+~~~
 
-内存流版本：
-
-```cpp
-#include <sstream>
-
-std::stringstream state_v(std::ios::in | std::ios::out | std::ios::binary);
-
-if (origin.save(0, 0, state_v) == false)
-    return 1;
-
-state_v.seekg(0);
-
-desg::rule_desg<> restored;
-desg::rule_desg_cmd_mgr_index mgr_index_v = 0;
-desg::rule_desg_cmd_index cmd_index_v = 0;
-
-if (restored.load(state_v, mgr_index_v, cmd_index_v) == false)
-    return 1;
-
-restored.resume(mgr_index_v, cmd_index_v);
-```
-
-保存内容：
-
-```text
-header
-var section
-cmd section
-stack + ip
-CRC32
-```
-
-`save`/`save_file` 保存的是**当前 VM 状态**，不只是变量；`resume` 从保存的 `ip` 继续，而不是从头执行。
-
-#### 示例 6：快照复制与自动资源清理
-
-```cpp
-desg::rule_desg<> origin;
-// ... 装载或构造 origin ...
-
-desg::rule_desg<> snapshot;
-snapshot.copy_from(origin);
-snapshot.run(0, 0);
-```
-
-- `copy_from` 复制变量、命令、栈、命令定义和回调；
-- 副本使用自己的 `rule_kit` 执行；
-- 可用来做快照/分支执行。
-
-文本 parser 自动分配出来的资源可以用：
-
-```cpp
-origin.release_auto_alloc();
-```
-
-手动 `add_set_var` / `add_set_cmd` / `alloc` 创建的资源不会被它自动删除。
+对应文件：[example/demo_copy.cpp](example/demo_copy.cpp)。
 
 #### 示例 7：错误处理
 
-```cpp
-desg::rule_desg<> vm;
-desg::rule_desg_text_error<alloc_t> error_v;
+验证未闭合文本块返回行列诊断，再验证运行时除零，目标值仍为 7。
 
-if (vm.load_text(source_v, error_v) == false)
+~~~cpp
+#include "demo_common.h"
+
+int main()
 {
-    std::printf(
-        "text error: line=%zu column=%zu code=%s message=%s\n",
-        error_v.line,
-        error_v.column,
-        std::string(desg::rule_design_error_text(error_v.code)).c_str(),
-        error_v.message.c_str());
-    return 1;
+	rule_vm_demo::machine vm;
+	rule_vm_demo::machine::text_error error;
+
+	if (vm.load_text("defvar 0 {\nvar a 0:0:0:0:8\n", error))
+		return 1;
+	if (!rule_vm_demo::expect("text_error_has_location", error.code != rule_design::rule_design_error::none && error.line != 0))
+		return 1;
+	constexpr std::string_view source = R"(
+defvar 0 {
+ var a 0:0:0:0:8 = 7
 }
-
-try
-{
-    vm.run_start();
+defcmd 0 {
+ div a, a, 0
+ ret
 }
-catch (const desg::rule_design_error_throw& error_v)
-{
-    std::printf(
-        "runtime error: code=%s message=%s\n",
-        std::string(desg::rule_design_error_text(error_v.error_code)).c_str(),
-        error_v.error_msg.c_str());
+start defcmd 0
+)";
+	if (!rule_vm_demo::load(vm, source))
+		return 1;
+	return rule_vm_demo::expect("runtime_division_by_zero", !vm.run_start() && vm.status().error != rule_design::rule_design_error::none && rule_vm_demo::read_qword(vm, 0, 0) == 7) ? 0 : 1;
 }
-```
+~~~
 
-`rule_design_error_throw` 不是 `std::exception` 子类，必须单独捕获。
+对应文件：[example/demo_error.cpp](example/demo_error.cpp)。
 
-也可以查询最近一次错误：
-
-```cpp
-const auto& error_v = vm.get_error();
-
-if (vm.has_error() == true)
-{
-    // error_v.code
-    // error_v.message
-}
-```
-
-#### 功能与示例对照
-
-|功能|示例|
-|---|---|
-|模板代码 + 自生成表达式|示例 8|
-|文本装载与执行|示例 1|
-|类汇编直接构造|示例 2|
-|自修改命令|示例 3|
-|自动生成命令|示例 4|
-|显式 `alloc` / `dealloc`|示例 4、示例 6|
-|文件序列化|示例 5|
-|流序列化|示例 5|
-|现场保存与 `resume`|示例 5|
-|快照复制|示例 6|
-|自动资源清理|示例 6|
-|文本错误|示例 7|
-|运行时错误|示例 7|
-##### 示例 8：模板代码 + 自生成表达式
+#### 示例 8：模板代码 + 自生成表达式
 
 `example/programs/jit_expr.rule` 是一个更复杂的例子：
 
@@ -3288,268 +2396,93 @@ exec:
 |间接跳转|`jmp c(cmd_tgt:...)`|
 |条件选择|`cmp` + `jmp ... eq ...`|
 
-C++ 侧只需要：
+三阶段 [jit_expr3.rule](example/programs/jit_expr3.rule) 用同样的方式求得 (7 - 2) × 3 + 4 = 19。
 
-```cpp
-#include <filesystem>
+~~~cpp
 #include "demo_common.h"
 
 int main(int argc, char** argv)
 {
-    rule_vm_demo::desg::rule_desg<> vm;
-    rule_vm_demo::desg::rule_desg_text_error<rule_vm_demo::alloc_t> error_v;
+	rule_vm_demo::machine vm;
+	rule_vm_demo::machine::text_error error;
+	const std::filesystem::path path = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path(__FILE__).parent_path() / "programs/jit_expr.rule";
 
-    const std::filesystem::path program_v =
-        argc > 1
-            ? std::filesystem::path(argv[1])
-            : std::filesystem::path("example/programs/jit_expr.rule");
+	if (!vm.load_text_file(path, error))
+	{
+		std::cerr << error.line << ':' << error.column << ' ' << error.message << '\n';
 
-    if (vm.load_text_file(program_v, error_v) == false)
-        return 1;
+		return 1;
+	}
+	if (!vm.run_start())
+	{
+		std::cerr << "runtime error=" << static_cast<unsigned>(vm.status().error) << " steps=" << vm.status().steps << " index=" << (vm.status().location ? vm.status().location->command : 99999) << "\n";
 
-    vm.run_start();
+		return 2;
+	}
+	const bool third = path.filename() == "jit_expr3.rule";
+	const std::optional<std::uint64_t> value = rule_vm_demo::read_qword(vm, 0, third ? 6 : 4);
 
-    const auto result_v = rule_vm_demo::read_qword(vm, 0, 4); // r
-    return result_v.has_value() && result_v.value() == 24 ? 0 : 1;
+	return rule_vm_demo::expect("template_codegen", value == (third ? 19 : 24) && vm.get_kernel().get_command(0, 100).has_value() && vm.get_kernel().get_command(0, 101).has_value()) ? 0 : 1;
 }
-```
+~~~
 
-对应文件：[`example/demo_template.cpp`](example/demo_template.cpp)。
+对应文件：[demo_template.cpp](example/demo_template.cpp)。
+
+#### 功能与示例对照
+
+|功能|示例|
+|---|---|
+|模板代码 + 自生成表达式|[示例 8](#示例-8模板代码--自生成表达式)|
+|文本装载与执行|[示例 1](#示例-1文本程序装载与运行)|
+|类汇编直接构造|[示例 2](#示例-2c-直接构造类汇编程序)|
+|自修改命令|[示例 3](#示例-3自修改)|
+|自动生成命令|[示例 4](#示例-4指令自动生成)|
+|显式 `alloc`|[示例 8](#示例-8模板代码--自生成表达式)|
+|文件序列化|[示例 5](#示例-5序列化现场保存与恢复)|
+|现场保存与 `resume`|[示例 5](#示例-5序列化现场保存与恢复)|
+|快照复制与移动|[示例 6](#示例-6快照复制与移动)|
+|文本错误|[示例 7](#示例-7错误处理)|
+|运行时错误|[示例 7](#示例-7错误处理)|
 
 ### rule_desg 公开接口对照
 
-|接口|作用|示例|
+| 接口 | 返回类型 | 参数与行为 |
 |---|---|---|
-|`rule_desg()` / `rule_desg(alloc)`|构造并注册 mov/cmp/jmp/call/ret/add/sub/mul/div/alloc/dealloc|示例 1|
-|`load_text`|解析文本并装载|示例 1、3、4、5、7|
-|`load_text_file`|从文件读取文本并装载|示例 1、8|
-|`run`|从指定 `(mgr,index)` 执行|示例 2|
-|`run_start`|从文本 `start` 入口执行|示例 1、3、4、5、8|
-|`resume`|从指定 `(mgr,index)` 继续，不清栈|示例 5|
-|`add_set_var`|直接写变量|示例 2|
-|`add_set_cmd`|直接写命令和操作数|示例 2|
-|`save_file`|保存完整 VM 状态到文件|示例 5|
-|`load_file`|从文件恢复并输出 ip|示例 5|
-|`save`|保存完整 VM 状态到流|示例 5|
-|`load`|从流恢复并输出 ip|示例 5|
-|`copy_from`|复制另一实例的存储/定义/回调|示例 6|
-|`copy_to`|复制到另一实例并重绑 outer|示例 6 补充|
-|`release_auto_alloc`|释放文本自动分配的资源|示例 6|
-|`clear` / `shrink_to_fit`|清空/收缩实例|示例 6 补充|
-|`get_owner`|取得底层 `rule_kit`|示例 2、6|
-|`get_error` / `has_error`|查询最近一次错误|示例 7|
-|`throw_error`|抛出 `rule_design_error_throw`|示例 7 补充|
+| **`explicit rule_desg(const allocator_t& allocator = {})`** | — | 绑定内部 `execution_state` 并预先注册示例指令。 |
+| **`get_kernel() noexcept`** | `machine_type&` | 取得底层 `rule_kit`，用于手工构建、查询或存档。 |
+| **`status() const noexcept`** | `const execution_state&` | 借用宿主的运行诊断，后续运行会重置该状态。 |
+| **`set_step_limit(std::size_t limit) noexcept`** | `void` | 改变单轮运行允许的最大 handler 步数。 |
+| **`entry() const noexcept`** | `ip_type` | 按值返回文本装载时确定的绝对入口。 |
+| **`load_text(std::string_view source, text_error& error)`** | `bool` | 接收 UTF-8 文本内容，失败时填入调用方的错误对象。 |
+| **`load_text_file(const std::filesystem::path& path, text_error& error)`** | `bool` | 读取有上限的文本文件，再走同一装载路径。 |
+| **`run(const ip_type& ip) / run_start()`** | `bool` | 从显式位置或已装载的入口启动，返回运行是否成功。 |
+| **`resume(position_type& position)`** | `bool` | 使用外部执行位置继续，保留调用栈。 |
+| **`copy_from(const rule_desg& source)`** | `bool` | 复制门面状态和文本入口，保持目标的宿主对象绑定。 |
+| **`copy_to(rule_desg& other) const`** | `bool` | 把门面状态和文本入口复制到目标。 |
+| **`move_from(rule_desg&& source)`** | `bool` | 接收源门面状态和文本入口，重置双方的运行诊断和工作区。 |
+| **`move_to(rule_desg& other)`** | `bool` | 把当前门面状态和文本入口转给目标，源可重新装载。 |
 
-### rule_desg 接口参数说明
-
-#### 构造
-
-|参数|类型|作用|
-|---|---|---|
-|`alloc_val`|`const alloc_rule_design&`|分配器；用于内核容器、文本 AST、临时 buffer 和自动分配账本|
-|无参构造|—|使用默认分配器|
-
-返回值：无。构造过程中会调用 `register_cmd_def()`，注册 `mov/cmp/jmp/call/ret/add/sub/mul/div/alloc/dealloc`。
-
-#### add_set_var
-
-```cpp
-bool add_set_var(
-    rule_desg_var_mgr_index mgr_index_v,
-    rule_desg_var_index var_index_v,
-    rule_desg_var_type var_type_v,
-    rule_desg_var_pos_index var_pos_begin_v,
-    const std::span<rule_desg_var_base>& var_content_v);
-```
-
-|参数|类型|作用|
-|---|---|---|
-|`mgr_index_v`|`var_mgr_index`|变量资源实例编号；不存在时内部 `add` 创建|
-|`var_index_v`|`var_index`|该实例内变量编号，是绝对索引的一部分|
-|`var_type_v`|`var_type`|用户类型标签，内核不解释业务含义|
-|`var_pos_begin_v`|`var_pos`|变量内写入起点，按字节|
-|`var_content_v`|`span<rule_desg_var_base>`|要写入的 raw bytes；长度即写入宽度|
-
-返回值：`true` 成功；`false` 失败并写 `error_state`。可能抛 `rule_design_error_throw`。
-
-#### add_set_cmd
-
-```cpp
-bool add_set_cmd(
-    rule_desg_cmd_mgr_index mgr_index_v,
-    rule_desg_cmd_index cmd_index_v,
-    rule_desg_cmd_def_type cmd_type_v,
-    rule_desg_cmd_op_index cmd_op_begin_v,
-    const std::initializer_list<rule_desg_op>& cmd_op_set_v);
-```
-
-|参数|类型|作用|
-|---|---|---|
-|`mgr_index_v`|`cmd_mgr_index`|命令资源实例编号|
-|`cmd_index_v`|`cmd_index`|命令编号，绝对索引的一部分|
-|`cmd_type_v`|`rule_desg_cmd_def_type`|指令类型；`mov/cmp/...` 决定 handler|
-|`cmd_op_begin_v`|`cmd_op_index`|从第几个操作数开始写|
-|`cmd_op_set_v`|`initializer_list<rule_desg_op>`|操作数列表；每个元素是 imm/var/cmd 之一|
-
-返回值：`true` 成功；`false` 失败并写 `error_state`。
-
-异常：可能抛 `rule_design_error_throw`；内核异常、分配失败会被 `add_set_cmd` 包装后抛出。
-
-#### load_text / load_text_file
-
-|接口|参数|作用|
-|---|---|---|
-|`load_text`|`text_v: std::string_view`|待解析文本；调用期间必须有效|
-|`load_text`|`error_v: rule_desg_text_error&`|输出错误；失败时填 `line/column/code/message`|
-|`load_text_file`|`path_v: filesystem::path`|代码文件路径；必须是普通文件且不超过大小上限|
-|`load_text_file`|`error_v: rule_desg_text_error&`|同上；还会报告文件、BOM、UTF-8 错误|
-
-返回值：`true` 装载成功；`false` 解析/装载失败。
-
-异常：文本装载会包装内核异常为 `rule_design_error_throw`；`std::bad_alloc`、`std::exception` 也可能被包装后抛出。
-
-`rule_desg_text_error` 字段：
-
-|字段|类型|作用|
-|---|---|---|
-|`line`|`size_t`|错误行号；语法解析错误从 1 开始，装载/文件级错误可能为 0|
-|`column`|`size_t`|错误列号；语法解析错误从 1 开始，装载/文件级错误可能为 0|
-|`code`|`rule_design_error`|错误类别|
-|`message`|`string_t`|错误说明|
-
-#### run / run_start / resume
-
-|接口|参数|作用|
-|---|---|---|
-|`run`|`mgr_index_v`|命令资源实例|
-|`run`|`cmd_index_v`|该实例内命令索引；作为执行 ip|
-|`run_start`|无|使用最近一次 `load_text` 记录的 `text_start_mgr/text_start_index`|
-|`resume`|`mgr_index_v`|恢复位置：命令资源实例|
-|`resume`|`cmd_index_v`|恢复位置：命令索引|
-
-- `run` 清空调用栈后从指定 ip 开始；
-- `run_start` 是 `run(text_start...)`；
-- `resume` 保留调用栈，从保存的 ip 继续。
-
-返回：三者都返回 `void`。
-
-异常：执行错误通过回调/`error_state` 传播；包装后的内核异常、分配失败可能抛 `rule_design_error_throw`。
-
-#### save / save_file
-
-|接口|参数|作用|
-|---|---|---|
-|`save`|`mgr_index_v`|写入的 ip 命令资源实例|
-|`save`|`cmd_index_v`|写入的 ip 命令索引|
-|`save`|`out_v`|输出流；写入完整 VM 状态|
-|`save_file`|`path_v`|输出文件路径|
-|`save_file`|`mgr_index_v`|写入的 ip 命令资源实例|
-|`save_file`|`cmd_index_v`|写入的 ip 命令索引|
-
-返回值：`true` 成功，`false` 失败。文件版本可能抛 `std::exception` 包装后的 `rule_design_error_throw`。
-
-#### load / load_file
-
-|接口|参数|作用|
-|---|---|---|
-|`load`|`in_v`|输入流；读取完整 VM 状态|
-|`load`|`mgr_index_v`|输出：恢复后的命令资源实例|
-|`load`|`cmd_index_v`|输出：恢复后的命令索引|
-|`load_file`|`path_v`|输入文件路径|
-|`load_file`|`mgr_index_v`|输出：恢复后的命令资源实例|
-|`load_file`|`cmd_index_v`|输出：恢复后的命令索引|
-
-返回值：`true` 成功；`false` 失败。失败时底层 rule 会被清空。
-
-异常：文件/流异常或反序列化异常会被包装为 `rule_design_error_throw`。
-
-#### copy_from / copy_to
-
-|接口|参数|作用|
-|---|---|---|
-|`copy_from`|`other_v: const rule_desg&`|源实例；复制变量、命令、栈、定义、回调|
-|`copy_to`|`other_v: rule_desg&`|目标实例；复制后重新注册定义并重绑 outer|
-
-返回值：无。目标必须已构造且类型一致。
-
-异常：复制/重新注册过程中分配失败或内核异常可能抛 `rule_design_error_throw`。
-
-#### release_auto_alloc / clear / shrink_to_fit
-
-|接口|作用|
-|---|---|
-|`release_auto_alloc`|删除文本/handler 自动分配并记录在 `auto_alloc_set` 的变量/命令|
-|`clear`|清空内核变量、命令、栈、临时 buffer 和自动分配账本|
-|`shrink_to_fit`|收缩内核存储和临时 buffer|
-
-返回：无。
-
-异常：`release_auto_alloc` 删除失败会抛 `rule_design_error_throw`；`clear` 不主动抛；`shrink_to_fit` 可能抛分配异常。
-
-#### get_owner / get_error / has_error / throw_error
-
-|接口|参数/返回|作用|
-|---|---|---|
-|`get_owner`|返回 `rule_kit&`|访问底层门面；用于高级操作|
-|`get_error`|返回 `const error_info&`|最近一次错误的 `code/message`|
-|`has_error`|返回 `bool`|是否有最近错误|
-|`throw_error`|`code: rule_design_error`、`message`|主动抛 `rule_design_error_throw`|
-
-- `get_owner` 返回门面引用；不抛异常。
-- `get_error` 返回最近错误引用；不抛异常。
-- `has_error` 返回 `bool`；不抛异常。
-- `throw_error` 总是抛出 `rule_design_error_throw`。
-
-补充片段：
-
-```cpp
-// 复制到另一个实例
-desg::rule_desg<> clone;
-origin.copy_to(clone);
-
-// 清空与收缩
-clone.clear();
-clone.shrink_to_fit();
-
-// 主动抛出 rule_design 错误
-try
-{
-    clone.throw_error(
-        desg::rule_design_error::exec__internal,
-        "manual failure");
-}
-catch (const desg::rule_design_error_throw& error_v)
-{
-    // error_v.error_code / error_v.error_msg
-}
-```
-
-注意：
-
-- `rule_desg` 的文本语法是示例层能力，不是内核 parser；
-- `copy_to` 的目标必须已经构造且类型一致；
-- `release_auto_alloc` 只清理文本自动分配的资源，不清理手动 `add_set_*` / `alloc` 创建的资源；
-- `throw_error` 会抛异常，应放在 `try` 中。
+手工装配通过 `get_kernel().add_variable` 和 `get_kernel().add_command`。二进制存档通过 `get_kernel().save` 和 `get_kernel().load` 或文件重载。文本装载与二进制加载有各自的输入和错误类型。
 
 ## 异常捕获
 
 |异常|来源|捕获方式|
 |---|---|---|
 |**kernel_error_throw**|无法回滚的内核失败|`catch (const kernel_error_throw& error)`；读取 `error.error_code` / `error.error_msg`|
-|**rule_design_error_throw**|`rule_desg` 包装层失败|`catch (const rule_design_error_throw& error)`；读取 `error.error_code` / `error.error_msg`|
+|**rule_design_error_throw**|示例文本解析中不可恢复的失败|`catch (const rule_design_error_throw& error)`；读取 `error.error_code` / `error.error_msg`|
 |**std::bad_alloc**|容器扩容/缓冲分配失败|`catch (const std::exception& error)`|
 |**std::filesystem_error**|路径/文件状态错误|`catch (const std::exception& error)`|
 |**std::ios_base::failure**|流读写错误|`catch (const std::exception& error)`|
 |**其它 std::exception**|标准库或分配器|`catch (const std::exception& error)`|
 
-`rule_desg` 会把内核异常转换成 `rule_design_error_throw`，因此使用示例层时通常先捕获后者。直接使用内核时捕获 `kernel_error_throw`。
+示例侧可以分别捕获 rule_design::rule_design_error_throw、kernel_error_throw 和标准库异常；正常业务诊断仍使用各接口返回值。
 
 正确顺序：
 
 ```cpp
 try
 {
-    kit.run(0, 0);
+    kit.run({0, 0});
 }
 catch (const kernel_error_throw& error)
 {
@@ -3565,95 +2498,64 @@ catch (const std::exception& error)
 注意：
 
 - `kernel_error_throw` 不是 `std::exception` 子类；
-- 必须放在 `std::exception` 之前；
+- 需单独捕获；
 - `std::bad_alloc` 属于 `std::exception`；
-- `save/load` 的 `std::filesystem_error`/流异常属于 `std::exception`。
+- `save/load` 的 `std::filesystem::filesystem_error`/流异常属于 `std::exception`。
 
 ## 编译与测试
 
-推荐使用 CMake：
+~~~powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4
+ctest --test-dir build --output-on-failure
+~~~
 
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
+| 选项 | 默认值 | 用途 |
+|---|---|---|
+| RULE_VM_BUILD_EXAMPLES | ON | 构建 8 个示例，并注册 9 个运行检查 |
+| RULE_VM_INSTALL | ON | 提供头文件安装和 find_package 配置 |
 
-单文件 g++ 验证示例：
+发布源码没有独立测试目录。两阶段、三阶段模板各有一个 CTest 用例。安装后可使用 rule_vm::rule_vm 和 rule_vm::rule_vm_example，外部 CMake 模板在 cmake/。
 
-```powershell
-g++ -std=c++23 -O2 -I src -I example example/demo_basic.cpp -o demo_basic.exe
-./demo_basic.exe
+当前版本在 Windows x64、GCC 16.1.0、C++23、Ninja 下验证。独立发布构建 9/9，开发 Debug 和 Release 各 53/53，67 个内核头和 10 个示例头独立编译通过。安装前缀移动、find_package 与外部模板消费均通过。
 
-g++ -std=c++23 -O2 -I src -I example example/demo_manual.cpp -o demo_manual.exe
-./demo_manual.exe
+## 从原项目迁移
 
-g++ -std=c++23 -O2 -I src -I example example/demo_self_modify.cpp -o demo_self_modify.exe
-./demo_self_modify.exe
+| 原使用方式 | 当前方式 |
+| --- | --- |
+| rule_kit 长名称类型与参数包装 | rule_vm 命名空间中的 operand、目标、视图、position 等短别名 |
+| 门面内部 op_cont 缓存 | 调用方传 parse_slot、preparation_slot 与 scratch |
+| cmd_single<const_flag> | 单一可写视图，无 const 模板参数 |
+| 改变容器后使用 ex 同步 | 通用 sync_ 系列额外接收引用位置 |
+| 批量接口后缀 `_many` | `_mul`，例如 `parse_allocated_mul` 与 `sync_write_mul` |
+| 错误依靠全局可变状态 | 结构化结果和诊断；执行错误交给回调 |
+| 每次入口建立局部执行器 | actuator_ 成员构造时绑定并复用 |
+| 旧长构建入口 | add_variable / add_command / get_command / get_variable |
+| 旧 bridge 适配 handler | 直接注册 rule_kit_cmd_param& 的函数指针 |
 
-g++ -std=c++23 -O2 -I src -I example example/demo_codegen.cpp -o demo_codegen.exe
-./demo_codegen.exe
+原本的“存储是数据、绝对索引身份、宿主定义指令、自修改与可序列化”的设计保留。重构改变模块边界和工作区所有权；不是承诺原始源码无需改动即可重新编译。
 
-g++ -std=c++23 -O2 -I src -I example example/demo_serialize.cpp -o demo_serialize.exe
-./demo_serialize.exe
+### 文本示例迁移
 
-g++ -std=c++23 -O2 -I src -I example example/demo_copy.cpp -o demo_copy.exe
-./demo_copy.exe
+example/rule_design 复用原项目的文本语法实现，替换旧 rule_kit 类型引用，改为 std::byte、新版指令结果和同步接口。宿主 runtime 重新接线，提供 `get_kernel()`、文本装载、执行和状态转移接口。
 
-g++ -std=c++23 -O2 -I src -I example example/demo_error.cpp -o demo_error.exe
-./demo_error.exe
+原 basic/manual/codegen/self_modify/copy/serialize/error/template 八类场景都有新的可执行示例。两个原始 JIT 程序继续运行。文本层增加输入/分配/执行预算、阶段提交和显式错误位置；修复原解析器中 \xHH 被按十进制读取及不完整转义被接受的问题。
 
-g++ -std=c++23 -O2 -I src -I example example/demo_template.cpp -o demo_template.exe
-./demo_template.exe example/programs/jit_expr.rule
-```
+内核 handler 的输入/输出没有新增长期缓存，示例工作区属于外部用户状态。默认示例算术用低字节优先字节数据；内核 transform 的协议字段和目标描述符仍用大端。迁移旧业务时不能把二者混为一谈。
 
-单文件内核测试：
+### 存档
 
-```powershell
-g++ -std=c++23 -O2 -w -I src/kernel/rule -I tests tests/kernel_runtime_tests.cpp -o kernel_runtime_tests.exe
-./kernel_runtime_tests.exe
-
-g++ -std=c++23 -O2 -w -I src/kernel/manager tests/manager_cursor_tests.cpp -o manager_cursor_tests.exe
-./manager_cursor_tests.exe
-
-g++ -std=c++23 -O2 -w -I src/kernel/rule -I tests tests/rollback_tests.cpp -o rollback_tests.exe
-./rollback_tests.exe
-
-g++ -std=c++23 -O2 -w -I src -I example -I tests tests/rule_kit_ref_tests.cpp -o rule_kit_ref_tests.exe
-./rule_kit_ref_tests.exe
-
-g++ -std=c++23 -O2 -w -I src -I example -I tests tests/rule_kit_public_tests.cpp -o rule_kit_public_tests.exe
-./rule_kit_public_tests.exe
-
-g++ -std=c++23 -O2 -w -I src -I example -I tests tests/serialize_tests.cpp -o serialize_tests.exe
-./serialize_tests.exe
-```
-
-MSVC：
-
-```powershell
-cl /nologo /O2 /std:c++latest /EHsc /utf-8 /I src /I example /I tests tests/serialize_tests.cpp
-```
+RVM2 的 48 字节头和段结构保留，CRC 算法已改为标准 CRC32。此前独立 serialize 的历史文件可能不兼容；应重新生成或编写有版本标识的迁移工具。外部业务版本必须由应用明确选择，不绕过版本核对来强行读取。
 
 ## 注意事项
 
-- `rule`、`rule_kit` 不可复制、不可移动；
-- `user_outer` 必须比 `rule_kit` 活得更久；
-- `rule_kit_outer` 中的指针由 `rule` 持有；
-- `copy_to` 会重建目标 outer；
-- `get_op_parse` / `get_op_cont_span` 的 span 只能在下一次解析前使用；
-- 边界变化导致缓冲区扩容时，所有旧指针/span 失效；
-- `get_var_cont_info` / `get_cmd_cont_info` 的 span 指向存储，存储修改后失效；
-- `get_stack` 的 span 在下一次 `get_stack`/`clear` 后失效；
-- `run` 不捕获异常，必须由调用方捕获；
-- `kernel_error_throw` 必须单独 catch；
-- `check_*`/`get_*` 失败通常只写 `int_info`，不抛异常；
-- `save/load` 返回 `bool`，具体序列化错误在 `rule_serialize` 层以 `kernel_error` 表示；
-- `load` 失败会清空目标 rule；
-- `rule_int_info` 仅作为执行诊断，不要修改其结构；
-- 自修改规则时，运行期应通过 `alloc` / `dealloc` / `write_op_cont_span` / `get_op_parse` 修改；修改当前命令后旧 `cmd_sgl` 副本和 `op_cont` 不会自动更新，必须重新从 `cmd_info` 获取；不要调用 `add_set_cmd_set` / `add_set_var_set`；
-- 内核不保证线程安全。
-
+- 宿主对象必须比绑定它的 `rule_kit` 存活更久。`rule` 和 `rule_kit` 通过已构造实例之间的四个复制、移动接口转移状态。
+- 复制或移动要求同类型实例及相等的分配器。执行期间应在宿主侧暂停相关操作，再转移状态。`move_from` 和 `move_to` 成功后，源的程序状态为空。
+- `span`、记录引用、迭代器与 `position_type` 中的游标可能借用内核存储或关联容器。修改容器、复制覆盖、移动或加载之后重新取得相关借用；要继续执行，先保存绝对 `ip`，再在目标重建执行位置。
+- 解析输出缓冲区由调用者持有。解析结果中的视图借用底层数据；运行期自修改使用 `rule_kit_cmd_param` 或接收当前位置的 `sync_*` 接口，结构修改后按需重新解析操作数。
+- 普通检查、解析和存档失败通过 `result` 报告。`run` 通过回调报告执行错误，抛出的 `kernel_error_throw` 与标准异常由宿主分别捕获。
+- `load` 校验成功后才替换程序状态，失败时仍可继续使用原状态。加载前由宿主准备指令和回调，加载后使用返回的 `ip` 恢复执行。资源准备与批量写入的失败范围见相应接口。
+- 内核不保证线程安全。由宿主串行安排同一实例的执行、转移和修改。
 
 ## 开源协议
 

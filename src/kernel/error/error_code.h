@@ -51,7 +51,6 @@ enum class [[nodiscard]] kernel_error
 	manager__page__add__emplace_unexpected,
 	manager__page__add__element_deconstruct_unexpected,
 
-
 	manager__page__insert_front__placeholder,
 	manager__page__insert_front__size_max,
 	manager__page__insert_front__emplace_back_unexpected,
@@ -205,6 +204,12 @@ enum class [[nodiscard]] kernel_error
 	serialize__cmd_restore_failed,
 	serialize__manager_restore_failed,
 	serialize__stack_restore_failed,
+
+	resource__resource__add__ref_overflow,
+	resource__resource__destroy__ref_invalid,
+
+	serialize__external_version_mismatch,
+	serialize__payload_size_mismatch,
 };
 
 struct kernel_error_throw
@@ -212,6 +217,14 @@ struct kernel_error_throw
 public:
 	kernel_error error_code;
 	std::string error_msg;
+
+public:
+	kernel_error_throw() = delete;
+	kernel_error_throw(kernel_error error_code_v, const std::string& error_msg_v) :
+	    error_code(error_code_v), error_msg(error_msg_v)
+	{
+	}
+
 public:
 	template<typename self_this>
 	decltype(auto) get_error_code(this self_this&& self)
@@ -223,12 +236,4 @@ public:
 	{
 		return std::forward_like<self_this>(self.error_msg);
 	}
-public:
-	kernel_error_throw() = delete;
-	kernel_error_throw(kernel_error error_code_v, const std::string& error_msg_v) :
-		error_code(error_code_v), error_msg(error_msg_v)
-	{
-
-	}
 };
-

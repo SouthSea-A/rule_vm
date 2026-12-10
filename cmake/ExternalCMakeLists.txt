@@ -1,0 +1,22 @@
+﻿cmake_minimum_required(VERSION 3.20)
+project(rule_vm_app LANGUAGES CXX)
+
+set(RULE_VM_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." CACHE PATH "Path to rule_vm_new or a directory containing its src tree")
+set(RULE_VM_APP_SOURCES "main.cpp" CACHE STRING "Application source files; separate multiple paths with semicolons")
+
+get_filename_component(rule_vm_root "${RULE_VM_ROOT}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+if(NOT EXISTS "${rule_vm_root}/src/rule_kit.h")
+    message(FATAL_ERROR "Set RULE_VM_ROOT to a directory containing src/rule_kit.h")
+endif()
+if(NOT RULE_VM_APP_SOURCES)
+    message(FATAL_ERROR "Set RULE_VM_APP_SOURCES to your application source files")
+endif()
+
+add_library(rule_vm_kernel INTERFACE)
+add_library(rule_vm::rule_vm ALIAS rule_vm_kernel)
+target_compile_features(rule_vm_kernel INTERFACE cxx_std_23)
+target_include_directories(rule_vm_kernel INTERFACE "${rule_vm_root}/src")
+
+add_executable(rule_vm_app ${RULE_VM_APP_SOURCES})
+set_target_properties(rule_vm_app PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(rule_vm_app PRIVATE rule_vm::rule_vm)

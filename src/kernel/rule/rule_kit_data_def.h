@@ -1,481 +1,135 @@
 ﻿#pragma once
-#include "../kernel_namespace.h"
-#include <cstdint>
-#include <cstddef>
-#include <utility>
-#include <type_traits>
-#include <functional>
-#include <optional>
-#include <span>
-#include "rule_data_def.h"
+#include "rule_engine.h"
+#include "rule_check.h"
 
-namespace rule_tool
+namespace rule_vm
 {
-	using rule_kit_kernel_error = kernel_error_throw;
 
-	using rule_kit_cmd_handle_type = cmd_data::op_cmd_type;
-	using rule_kit_cmd_mgr_index = cmd_data::cmd_mgr_index;
-	using rule_kit_cmd_type = cmd_data::cmd_type;
-	using rule_kit_cmd_index = cmd_data::cmd_index;
-	using rule_kit_cmd_op_index = cmd_data::cmd_op_index;
-
-	using rule_kit_var_handle_type = cmd_data::op_var_type;
-	using rule_kit_var_mgr_index = var_cont_data::var_mgr_index;
-	using rule_kit_var_type = var_cont_data::var_type;
-	using rule_kit_var_index = var_cont_data::var_index;
-	using rule_kit_var_pos_index = var_cont_data::var_pos;
-
-	using rule_kit_var_base = rdata::rule_var_base_t;
-
-	using rule_kit_imm_handle_type = cmd_data::imm_type;
-
-	using rule_kit_imm_tgt = cmd_data::imm_target;
-	using rule_kit_var_tgt = cmd_data::var_target;
-	using rule_kit_cmd_tgt = cmd_data::cmd_target;
-	using rule_kit_cmd_op_sgl = cmd_data::cmd_op_single;
-
-	using rule_kit_int_info = rdata::rule_int_info;
-
-	using rule_kit_cmd_sgl = rdata::rule_cmd_sgl;
-
-	template<typename alloc_rule_kit>
-	using rule_kit_cmd_ip = rdata::rule_run_ip<alloc_rule_kit>;
-
-	template<typename alloc_rule_kit, typename user_outer = std::monostate>
-	struct rule_kit_cmd_info
+	template<typename user_t, typename allocator_t>
+	class rule_kit_cmd_param
 	{
 	public:
-		using cmd_mgr_kit = typename rule<alloc_rule_kit, user_outer>::cmd_mgr;
-	public:
-		rule_kit_cmd_ip<alloc_rule_kit> cmd_ip;
-		std::reference_wrapper<cmd_mgr_kit> cmd_mgr;
-		rule_kit_cmd_sgl cmd_sgl;
-	public:
-		template<typename self_this>
-		decltype(auto) get_cmd_ip(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.cmd_ip);
-		}
-		template<typename self_this>
-		decltype(auto) get_cmd_mgr(this self_this&& self) noexcept
-		{
-			return self.cmd_mgr.get();
-		}
-		template<typename self_this>
-		decltype(auto) get_cmd_sgl(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.cmd_sgl);
-		}
-	public:
-		rule_kit_cmd_info() = delete;
-		rule_kit_cmd_info(const rule_kit_cmd_ip<alloc_rule_kit>& cmd_ip_v, cmd_mgr_kit& cmd_mgr_v, rule_kit_cmd_sgl& cmd_sgl_v) :
-			cmd_ip(cmd_ip_v), cmd_mgr(cmd_mgr_v), cmd_sgl(cmd_sgl_v)
-		{
+		using context_type = rule_kit<user_t, allocator_t>;
+		using position_type = typename storage_types<allocator_t>::execution_position;
+		using ip_type = typename storage_types<allocator_t>::instruction_pointer;
+		using result_type = rule_kit_cmd_res<allocator_t>;
 
-		}
-	};
-
-	template<typename alloc_rule_kit, typename user_outer = std::monostate>
-	struct rule_kit_cmd_param
-	{
-		friend class rule_kit<alloc_rule_kit, user_outer>;
-	public:
-		using cmd_invoke_param = typename rule<alloc_rule_kit, user_outer>::cmd_act_param;
 	private:
-		cmd_invoke_param& param_orign;
-		template<typename self_this>
-		decltype(auto) get_param_orign(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.param_orign);
-		}
-		bool sync_cmd_info()
-		{
-			auto cmd_mgr_res = this->owner.get_owner().get_cmd_set().get(this->cmd_info.cmd_ip.get_cmd_set_index());
+		context_type& machine_;
+		position_type& position_;
+		const ip_type& executing_ip_;
 
-			if (cmd_mgr_res.has_value() == false)
-				return false;
-
-			auto& cmd_mgr_v = cmd_mgr_res.value().get().get_content();
-			auto it_res = cmd_mgr_v.get_it(this->cmd_info.cmd_ip.get_index());
-
-			if (it_res.has_value() == false)
-				return false;
-
-			this->cmd_info.cmd_mgr = std::ref(cmd_mgr_v);
-			this->cmd_info.cmd_sgl = *it_res.value();
-			return true;
-		}
 	public:
-		rule_kit<alloc_rule_kit, user_outer>& owner;
-		rule_kit_int_info& int_info_save;
-		rule_kit_cmd_info<alloc_rule_kit, user_outer> cmd_info;
+		rule_kit_cmd_param(context_type& machine, position_type& position, const ip_type& executing_ip) noexcept :
+		    machine_(machine), position_(position), executing_ip_(executing_ip)
+		{
+		}
+
 	public:
-		template<typename self_this>
-		decltype(auto) get_owner(this self_this&& self) noexcept
+		context_type& get_machine() noexcept
 		{
-			return std::forward_like<self_this>(self.owner);
+			return this->machine_;
 		}
-		template<typename self_this>
-		decltype(auto) get_int_info_save(this self_this&& self) noexcept
+		user_t& get_user() noexcept
 		{
-			return std::forward_like<self_this>(self.int_info_save);
+			return this->machine_.get_user();
 		}
-		template<typename self_this>
-		decltype(auto) get_cmd_info(this self_this&& self) noexcept
+		position_type& get_position() noexcept
 		{
-			return std::forward_like<self_this>(self.cmd_info);
+			return this->position_;
 		}
+		const ip_type& get_ip() const noexcept
+		{
+			return this->executing_ip_;
+		}
+		operand_location get_location(operand_index index) const noexcept
+		{
+			return {this->get_ip().get_cmd_set_index(), this->get_ip().get_index(), index};
+		}
+		result<command_view> get_command()
+		{
+			if (this->position_.is_dirty())
+				return std::unexpected(error{check_error{check_code::invalid_position}});
+
+			return this->machine_.get_command(this->get_ip().get_cmd_set_index(), this->get_ip().get_index());
+		}
+
 	public:
-		void set_int_info_save(const rule_kit_int_info& int_info_save_v)
+		result<void> check_command(command_type type, std::size_t minimum_operands)
 		{
-			this->int_info_save = int_info_save_v;
-			return;
+			result<command_view> value = this->get_command();
+
+			if (value.has_value() == false)
+				return std::unexpected(value.error());
+
+			return rule_vm::check_command(value.value(), type, minimum_operands);
 		}
+		result<void> check_operand(operand_index index, operand_kind kind, bool exclude = false)
+		{
+			result<command_view> value = this->get_command();
+
+			if (value.has_value() == false)
+				return std::unexpected(value.error());
+
+			result<void> checked = rule_vm::check_operand(value.value(), index, kind, exclude);
+
+			if (checked.has_value() == false)
+				checked.error().source = this->get_location(index);
+
+			return checked;
+		}
+
 	public:
-		rule_kit_cmd_param() = delete;
-		rule_kit_cmd_param(cmd_invoke_param& param_orign_v, rule_kit<alloc_rule_kit, user_outer>& owner_v, rule_kit_int_info& int_info_save_v, const rule_kit_cmd_info<alloc_rule_kit, user_outer>& cmd_info_v) :
-			param_orign(param_orign_v), owner(owner_v), int_info_save(int_info_save_v), cmd_info(cmd_info_v)
+		result<parsed_operand> parse(operand_index index)
 		{
+			if (this->position_.is_dirty())
+				return std::unexpected(error{check_error{check_code::invalid_position}, this->get_location(index)});
 
+			return this->machine_.parse(this->get_location(index));
 		}
-	};
+		result<std::span<parse_slot>> parse_operands(std::span<const operand_location> requests, std::span<parse_slot> output)
+		{
+			return this->machine_.parse_operands(requests, output);
+		}
+		result<parsed_operand> parse_allocated(operand_index index, bool increase_owner = true, bool increase_record = true)
+		{
+			return this->machine_.sync_parse_allocated(this->get_location(index), this->position_, increase_owner, increase_record);
+		}
+		result<std::span<parse_slot>> parse_allocated_mul(std::span<const allocation_request> requests, std::span<preparation_slot> scratch, std::span<parse_slot> output)
+		{
+			return this->machine_.sync_parse_allocated_mul(requests, scratch, output, this->position_);
+		}
 
-	using rule_kit_int_t = act_data::act_run_int_t;
-
-	template<typename alloc_rule_kit>
-	struct rule_kit_cmd_res
-	{
 	public:
-		rule_kit_int_t res_t;
-		std::optional<rule_kit_cmd_ip<alloc_rule_kit>> cmd_tgt_ip;
+		template<typename target_param_t>
+		result<void> allocate(const target_param_t& target, bool increase_owner = true, bool increase_record = true)
+		{
+			return this->machine_.sync_allocate(target, this->position_, increase_owner, increase_record);
+		}
+		template<typename target_param_t>
+		result<void> release(const target_param_t& target)
+		{
+			return this->machine_.sync_release(target, this->position_);
+		}
+
 	public:
-		template<typename self_this>
-		decltype(auto) get_res_t(this self_this&& self) noexcept
+		result<write_report> erase(const erase_target& target)
 		{
-			return std::forward_like<self_this>(self.res_t);
+			return this->machine_.sync_erase(target, this->position_);
 		}
-		template<typename self_this>
-		decltype(auto) get_cmd_tgt_ip(this self_this&& self) noexcept
+		result<write_report> write(const parsed_operand& target, const parsed_operand& source, std::span<std::byte> scratch = {})
 		{
-			return std::forward_like<self_this>(self.cmd_tgt_ip);
+			return this->machine_.sync_write(target, source, this->position_, scratch);
 		}
+		result<std::size_t> write_mul(std::span<const write_request> requests, std::span<std::byte> scratch = {})
+		{
+			return this->machine_.sync_write_mul(requests, this->position_, scratch);
+		}
+
 	public:
-		void set_res_t(rule_kit_int_t res_t_v)
+		static result_type fail(error failure)
 		{
-			this->res_t = res_t_v;
-			return;
-		}
-		void set_cmd_tgt_ip(const std::optional<rule_kit_cmd_ip<alloc_rule_kit>>& cmd_tgt_ip_v)
-		{
-			this->cmd_tgt_ip = cmd_tgt_ip_v;
-			return;
-		}
-	public:
-		rule_kit_cmd_res() :
-			res_t(rule_kit_int_t::next), cmd_tgt_ip(std::nullopt)
-		{
-
-		}
-		rule_kit_cmd_res(rule_kit_int_t res_t_v, const std::optional<rule_kit_cmd_ip<alloc_rule_kit>>& cmd_tgt_ip_v) :
-			res_t(res_t_v), cmd_tgt_ip(cmd_tgt_ip_v)
-		{
-
-		}
-	};
-
-	template<typename alloc_rule_kit, typename user_outer = std::monostate>
-	using rule_kit_cmd_call = rule_kit_cmd_res<alloc_rule_kit> (*)(rule_kit_cmd_param<alloc_rule_kit, user_outer>&);
-
-	template<typename alloc_rule_kit, typename user_outer = std::monostate>
-	struct rule_kit_cmd_proxy_call
-	{
-	public:
-		using owner_t = rule<alloc_rule_kit, user_outer>;
-		using owner_kit_t = rule_kit<alloc_rule_kit, user_outer>;
-		using cmd_invoke_param = typename owner_t::cmd_act_param;
-		using cmd_invoke_res = typename owner_t::cmd_act_res;
-		using cmd_invoke_act_ip = typename owner_t::run_ip;
-		using cmd_invoke_proxy_param = rule_kit_cmd_param<alloc_rule_kit, user_outer>;
-		using cmd_invoke_info = rule_kit_cmd_info<alloc_rule_kit, user_outer>;
-	public:
-		rule_kit_cmd_call<alloc_rule_kit, user_outer> cmd_outer_call;
-	public:
-		cmd_invoke_res operator()(cmd_invoke_param& param_ref) const
-		{
-			owner_kit_t& rule_kit_ref = param_ref.get_data_outer()->get_kit();
-			owner_t& owner_ref = rule_kit_ref.get_owner();
-			rule_kit_int_info rule_kit_int;
-			cmd_invoke_res res;
-
-			owner_ref.set_int_info_run
-			(
-				rule_kit_int,
-				rdata::rule_int_t::none,
-				rdata::rule_int_info_base_error_t(std::in_place_type<std::monostate>, std::monostate()),
-				rdata::rule_int_info_cont(std::in_place_type<std::monostate>, std::monostate())
-			);
-
-			if (this->cmd_outer_call == nullptr)
-			{
-				owner_ref.set_act_run_int(res, act_data::act_run_int_t::error, param_ref, std::nullopt, rule_kit_int);
-				return res;
-			}
-
-			typename owner_t::parse_run_param param_parse(param_ref);
-
-			if (param_parse.get_cmd_mgr_tgt().has_value() == false || param_parse.get_cmd().has_value() == false)
-			{
-				owner_ref.set_int_info_run
-				(
-					rule_kit_int,
-					rdata::rule_int_t::parse_run_param_error,
-					rdata::rule_int_info_base_error_t(std::in_place_type<std::monostate>, std::monostate()),
-					rdata::rule_int_info_cont(std::in_place_type<std::monostate>, std::monostate())
-				);
-				owner_ref.set_act_run_int(res, act_data::act_run_int_t::error, param_ref, std::nullopt, rule_kit_int);
-				return res;
-			}
-
-			cmd_invoke_proxy_param proxy_param
-			(
-				param_ref,
-				rule_kit_ref,
-				rule_kit_int,
-				cmd_invoke_info
-				(
-					param_ref.get_ip(),
-					param_parse.get_cmd_mgr_tgt().value().get(),
-					param_parse.get_cmd().value()
-				)
-			);
-
-			rule_kit_cmd_res invoke_res = this->cmd_outer_call(proxy_param);
-
-			owner_ref.set_act_run_int
-			(
-				res,
-				invoke_res.get_res_t(),
-				param_ref,
-				invoke_res.get_cmd_tgt_ip().has_value() == false ? std::nullopt : std::make_optional(invoke_res.get_cmd_tgt_ip().value()),
-				rule_kit_int
-			);
-
-			return res;
-		}
-	public:
-		template<typename self_this>
-		decltype(auto) get_cmd_outer_call(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.cmd_outer_call);
-		}
-	public:
-		void set_cmd_outer_call(const rule_kit_cmd_call<alloc_rule_kit, user_outer>& cmd_outer_call_v)
-		{
-			this->cmd_outer_call = cmd_outer_call_v;
-			return;
-		}
-	public:
-		rule_kit_cmd_proxy_call() = delete;
-		rule_kit_cmd_proxy_call(const rule_kit_cmd_call<alloc_rule_kit, user_outer>& cmd_def_v) :
-			cmd_outer_call(cmd_def_v)
-		{
-
-		}
-	};
-
-	template<typename alloc_rule_kit, typename user_outer = std::monostate>
-	using rule_kit_cmd_cb_int = void (*)(rule_kit_outer<rule_kit<alloc_rule_kit, user_outer>, user_outer>&, act_data::act_run_int_t, const rule_kit_int_info&, rule_kit_cmd_ip<alloc_rule_kit>, std::optional<rule_kit_cmd_ip<alloc_rule_kit>>&, std::optional<rule_kit_cmd_sgl>, bool&);
-
-	template<typename alloc_rule_kit, typename user_outer = std::monostate>
-	using rule_kit_cmd_cb_rc_err = void (*)(rule_kit_outer<rule_kit<alloc_rule_kit, user_outer>, user_outer>&, kernel_error, rule_kit_cmd_ip<alloc_rule_kit>&, bool&);
-
-	template<typename alloc_rule_kit, typename user_outer = std::monostate>
-	using rule_kit_cmd_cb_err = void (*)(rule_kit_outer<rule_kit<alloc_rule_kit, user_outer>, user_outer>&, act_data::act_err_t, rule_kit_cmd_ip<alloc_rule_kit>&, bool&);
-
-	using rule_kit_cmd_cb_hook_t = act_data::act_hook_t;
-
-	template<typename alloc_rule_kit, typename user_outer = std::monostate>
-	using rule_kit_cmd_cb_hook = rule_kit_cmd_cb_hook_t (*)(rule_kit_outer<rule_kit<alloc_rule_kit, user_outer>, user_outer>&, rule_kit_cmd_ip<alloc_rule_kit>&, std::optional<rule_kit_cmd_sgl>);
-
-	struct rule_kit_var_read_info
-	{
-	public:
-		var_cont_data::var_mgr_index mgr_index;
-		var_cont_data::var_index index;
-		var_cont_data::var_type& type;
-		var_cont_data::var_pos begin;
-		var_cont_data::var_read_width width;
-		var_cont_data::var_ref ref;
-		std::span<rdata::rule_var_base_t> span_cont;
-	public:
-		template<typename self_this>
-		decltype(auto) get_mgr_index(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.mgr_index);
-		}
-		template<typename self_this>
-		decltype(auto) get_index(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.index);
-		}
-		template<typename self_this>
-		decltype(auto) get_type(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.type);
-		}
-		template<typename self_this>
-		decltype(auto) get_begin(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.begin);
-		}
-		template<typename self_this>
-		decltype(auto) get_width(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.width);
-		}
-		template<typename self_this>
-		decltype(auto) get_ref(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.ref);
-		}
-		template<typename self_this>
-		decltype(auto) get_span_cont(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.span_cont);
-		}
-	public:
-		void set_mgr_index(var_cont_data::var_mgr_index mgr_index_v)
-		{
-			this->mgr_index = mgr_index_v;
-			return;
-		}
-		void set_index(var_cont_data::var_index index_v)
-		{
-			this->index = index_v;
-			return;
-		}
-		void set_type(var_cont_data::var_type type_v)
-		{
-			this->type = type_v;
-			return;
-		}
-		void set_begin(var_cont_data::var_pos begin_v)
-		{
-			this->begin = begin_v;
-			return;
-		}
-		void set_width(var_cont_data::var_read_width width_v)
-		{
-			this->width = width_v;
-			return;
-		}
-		void set_ref(var_cont_data::var_ref ref_v)
-		{
-			this->ref = ref_v;
-			return;
-		}
-		void set_span_cont(const std::span<rdata::rule_var_base_t>& span_cont_v)
-		{
-			this->span_cont = span_cont_v;
-			return;
-		}
-	public:
-		rule_kit_var_read_info() = delete;
-		rule_kit_var_read_info(var_cont_data::var_mgr_index mgr_index_v, var_cont_data::var_index index_v, var_cont_data::var_type& type_v, var_cont_data::var_pos begin_v, var_cont_data::var_read_width width_v, var_cont_data::var_ref ref_v, const std::span<rdata::rule_var_base_t>& span_cont_v) :
-			mgr_index(mgr_index_v), index(index_v), type(type_v), begin(begin_v), width(width_v), ref(ref_v), span_cont(span_cont_v)
-		{
-
-		}
-	};
-
-	struct rule_kit_cmd_read_info
-	{
-	public:
-		cmd_data::cmd_mgr_index mgr_index;
-		cmd_data::cmd_index index;
-		cmd_data::cmd_type& type;
-		cmd_data::cmd_op_index begin;
-		cmd_data::cmd_op_width width;
-		std::size_t ref;
-		std::span<cmd_data::cmd_op_single> span_cont;
-	public:
-		template<typename self_this>
-		decltype(auto) get_mgr_index(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.mgr_index);
-		}
-		template<typename self_this>
-		decltype(auto) get_index(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.index);
-		}
-		template<typename self_this>
-		decltype(auto) get_type(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.type);
-		}
-		template<typename self_this>
-		decltype(auto) get_begin(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.begin);
-		}
-		template<typename self_this>
-		decltype(auto) get_width(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.width);
-		}
-		template<typename self_this>
-		decltype(auto) get_ref(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.ref);
-		}
-		template<typename self_this>
-		decltype(auto) get_span_cont(this self_this&& self) noexcept
-		{
-			return std::forward_like<self_this>(self.span_cont);
-		}
-	public:
-		void set_mgr_index(cmd_data::cmd_mgr_index mgr_index_v)
-		{
-			this->mgr_index = mgr_index_v;
-			return;
-		}
-		void set_index(cmd_data::cmd_index index_v)
-		{
-			this->index = index_v;
-			return;
-		}
-		void set_type(cmd_data::cmd_type type_v)
-		{
-			this->type = type_v;
-			return;
-		}
-		void set_begin(cmd_data::cmd_op_index begin_v)
-		{
-			this->begin = begin_v;
-			return;
-		}
-		void set_width(cmd_data::cmd_op_width width_v)
-		{
-			this->width = width_v;
-			return;
-		}
-		void set_ref(std::size_t ref_v)
-		{
-			this->ref = ref_v;
-			return;
-		}
-		void set_span_cont(const std::span<cmd_data::cmd_op_single>& span_cont_v)
-		{
-			this->span_cont = span_cont_v;
-			return;
-		}
-	public:
-		rule_kit_cmd_read_info() = delete;
-		rule_kit_cmd_read_info(cmd_data::cmd_mgr_index mgr_index_v, cmd_data::cmd_index index_v, cmd_data::cmd_type& type_v, cmd_data::cmd_op_index begin_v, cmd_data::cmd_op_width width_v, std::size_t ref_v, const std::span<cmd_data::cmd_op_single>& span_cont_v) :
-			mgr_index(mgr_index_v), index(index_v), type(type_v), begin(begin_v), width(width_v), ref(ref_v), span_cont(span_cont_v)
-		{
-
+			return {control::error, std::nullopt, std::move(failure)};
 		}
 	};
 }

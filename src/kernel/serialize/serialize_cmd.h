@@ -1,10 +1,14 @@
 ﻿#pragma once
-#include "../kernel_namespace.h"
-#include <array>
+#include "../resource/rc_data_def.h"
+#include "../serialize_namespace.h"
+#include <cstdint>
 #include <cstring>
 #include <span>
 #include <variant>
+#include <array>
 #include <limits>
+#include <type_traits>
+#include "../command/cmd_data_def.h"
 #include "serialize_data_def.h"
 #include "serialize_io.h"
 #include "serialize_cmd_data_def.h"
@@ -13,206 +17,268 @@ namespace rule_serialize_cmd
 {
 	namespace detail
 	{
-		template<typename rule_t>
-		inline bool write_target(rule_serialize::stream_writer& writer_v, rule_t& rule_v, const auto& tgt_v, std::uint8_t tag_v, std::size_t raw_size_v)
+		constexpr std::size_t OPERAND_FIELD_COUNT = 6;
+		constexpr std::size_t OPERAND_FIELD_BYTES = 8;
+		constexpr std::size_t OPERAND_TAG_BYTES = 8;
+
+		inline void write_field(std::span<std::byte> bytes_v, std::uint64_t value_v) noexcept
 		{
-			using raw_t = typename rule_t::serialize_var_base_t;
-			using info_t = typename rule_t::serialize_info_t;
-			std::array<raw_t, rule_t::serialize_raw_bytes_size_op> raw_v{};
-			std::span<raw_t> raw_span_v(raw_v.data(), raw_size_v);
-			info_t int_info_v{};
+			for (std::size_t byte_index = 0; byte_index < OPERAND_FIELD_BYTES; byte_index++)
+				bytes_v[byte_index] = static_cast<std::byte>((value_v >> ((7 - byte_index) * 8)) & 0xff);
 
-			if (rule_v.transform_tgt_to_raw_bytes_run(int_info_v, tgt_v, raw_span_v) == false)
-				return false;
+			return;
+		}
+		inline std::uint64_t read_field(std::span<const std::byte> bytes_v) noexcept
+		{
+			std::uint64_t value_v = 0;
 
-			writer_v.put_u8(tag_v);
-			writer_v.put_bytes(std::span<const rule_serialize::byte_t>(
-				reinterpret_cast<const rule_serialize::byte_t*>(raw_span_v.data()),
-				raw_span_v.size()));
-			return true;
+			for (std::size_t byte_index = 0; byte_index < OPERAND_FIELD_BYTES; byte_index++)
+				value_v = (value_v << 8) | static_cast<std::uint64_t>(bytes_v[byte_index]);
+
+			return value_v;
 		}
 
-		template<typename rule_t>
-		inline bool write_op(rule_serialize::stream_writer& writer_v, rule_t& rule_v, const typename rule_t::serialize_cmd_op_single_t& op_v)
+		template<typename target_t>
+		constexpr std::size_t target_bytes() noexcept
 		{
-			using imm_t = typename rule_t::serialize_imm_target_t;
-			using var_target_t = typename rule_t::serialize_var_target_t;
-			using cmd_target_t = typename rule_t::serialize_cmd_target_t;
-			if (const auto* imm_v = std::get_if<imm_t>(&op_v))
-				return write_target(writer_v, rule_v, *imm_v, 0, rule_t::serialize_raw_bytes_size_imm);
+			if constexpr (std::is_same_v<target_t, cmd_data::imm_target>)
+				return OPERAND_FIELD_BYTES * 2;
 
-			if (const auto* var_v = std::get_if<var_target_t>(&op_v))
-				return write_target(writer_v, rule_v, *var_v, 1, rule_t::serialize_raw_bytes_size_var);
-
-			if (const auto* cmd_v = std::get_if<cmd_target_t>(&op_v))
-				return write_target(writer_v, rule_v, *cmd_v, 2, rule_t::serialize_raw_bytes_size_cmd);
-
-			return false;
+			return OPERAND_FIELD_BYTES * OPERAND_FIELD_COUNT;
 		}
 
-		template<typename rule_t>
-		bool read_target(rule_serialize::stream_reader& reader_v, rule_t& rule_v, typename rule_t::serialize_cmd_op_single_t& op_save)
+		template<typename target_t>
+		void write_target(std::span<std::byte> bytes_v, const target_t& target_v) noexcept
 		{
-			using raw_t = typename rule_t::serialize_var_base_t;
-			using info_t = typename rule_t::serialize_info_t;
-			using imm_t = typename rule_t::serialize_imm_target_t;
-			using var_target_t = typename rule_t::serialize_var_target_t;
-			using cmd_target_t = typename rule_t::serialize_cmd_target_t;
+			write_field(bytes_v, static_cast<std::uint64_t>(target_v.get_handle_type()));
+			write_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 1), static_cast<std::uint64_t>(target_v.get_ownership()));
+			write_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 2), static_cast<std::uint64_t>(target_v.get_index()));
+			write_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 3), static_cast<std::uint64_t>(target_v.get_type()));
+			write_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 4), static_cast<std::uint64_t>(target_v.get_begin()));
+			write_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 5), static_cast<std::uint64_t>(target_v.get_width()));
+
+			return;
+		}
+		inline void write_target(std::span<std::byte> bytes_v, const cmd_data::imm_target& target_v) noexcept
+		{
+			write_field(bytes_v, static_cast<std::uint64_t>(target_v.get_type()));
+
+			const std::array<cmd_data::cmd_var_base_type, cmd_data::imm_width_byte_max>& data_v = target_v.get_data();
+
+			std::memcpy(bytes_v.data() + OPERAND_FIELD_BYTES, data_v.data(), data_v.size());
+
+			return;
+		}
+
+		template<typename target_t>
+		target_t read_target(std::span<const std::byte> bytes_v) noexcept
+		{
+			using mode_type = decltype(target_t{}.handle_type);
+
+			return target_t(
+			    static_cast<mode_type>(read_field(bytes_v)),
+			    read_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 1)),
+			    read_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 2)),
+			    read_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 3)),
+			    read_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 4)),
+			    read_field(bytes_v.subspan(OPERAND_FIELD_BYTES * 5)));
+		}
+		inline cmd_data::imm_target read_target_imm(std::span<const std::byte> bytes_v) noexcept
+		{
+			std::array<cmd_data::cmd_var_base_type, cmd_data::imm_width_byte_max> data_v{};
+
+			std::memcpy(data_v.data(), bytes_v.data() + OPERAND_FIELD_BYTES, data_v.size());
+
+			return cmd_data::imm_target(static_cast<cmd_data::imm_type>(read_field(bytes_v)), data_v);
+		}
+
+		inline bool read_bytes(rule_serialize::stream_reader& reader_v, std::span<std::byte> bytes_v)
+		{
+			return reader_v.get_bytes(bytes_v);
+		}
+
+		template<typename op_t>
+		rule_serialize::result write_op(rule_serialize::stream_writer& writer_v, const op_t& op_v)
+		{
+			if (op_v.valueless_by_exception() == true || op_v.index() > 2)
+				return std::unexpected(kernel_error::serialize__invalid_section);
+
+			std::array<std::byte, rule_serialize::SERIALIZE_MAX_TARGET_BYTES> buffer_v{};
+			std::size_t payload_size_v = 0;
+
+			std::visit([&](const auto& target_v)
+			{
+				using target_t = std::decay_t<decltype(target_v)>;
+
+				payload_size_v = detail::target_bytes<target_t>();
+				detail::write_target(std::span<std::byte>(buffer_v.data(), payload_size_v), target_v);
+			}, op_v);
+
+			writer_v.put_u8(static_cast<std::uint8_t>(op_v.index()));
+			writer_v.put_bytes(std::span<const std::byte>(buffer_v.data(), payload_size_v));
+
+			return {};
+		}
+
+		template<typename op_t>
+		rule_serialize::result read_op(rule_serialize::stream_reader& reader_v, op_t& op_save)
+		{
 			std::uint8_t tag_v = 0;
 
 			if (reader_v.get_u8(tag_v) == false)
-				return false;
+				return std::unexpected(kernel_error::serialize__truncated);
 
-			std::size_t raw_size_v = 0;
+			std::array<std::byte, rule_serialize::SERIALIZE_MAX_TARGET_BYTES> buffer_v{};
 
 			switch (tag_v)
 			{
 			case 0:
 			{
-				raw_size_v = rule_t::serialize_raw_bytes_size_imm;
-				break;
+				const std::size_t size_v = detail::target_bytes<cmd_data::imm_target>();
+
+				if (read_bytes(reader_v, std::span<std::byte>(buffer_v.data(), size_v)) == false)
+					return std::unexpected(kernel_error::serialize__truncated);
+
+				op_save.template emplace<cmd_data::imm_target>(detail::read_target_imm(std::span<const std::byte>(buffer_v.data(), size_v)));
+
+				return {};
 			}
 			case 1:
 			{
-				raw_size_v = rule_t::serialize_raw_bytes_size_var;
-				break;
+				const std::size_t size_v = detail::target_bytes<cmd_data::var_target>();
+
+				if (read_bytes(reader_v, std::span<std::byte>(buffer_v.data(), size_v)) == false)
+					return std::unexpected(kernel_error::serialize__truncated);
+
+				op_save.template emplace<cmd_data::var_target>(detail::read_target<cmd_data::var_target>(std::span<const std::byte>(buffer_v.data(), size_v)));
+
+				return {};
 			}
 			case 2:
 			{
-				raw_size_v = rule_t::serialize_raw_bytes_size_cmd;
-				break;
+				const std::size_t size_v = detail::target_bytes<cmd_data::cmd_target>();
+
+				if (read_bytes(reader_v, std::span<std::byte>(buffer_v.data(), size_v)) == false)
+					return std::unexpected(kernel_error::serialize__truncated);
+
+				op_save.template emplace<cmd_data::cmd_target>(detail::read_target<cmd_data::cmd_target>(std::span<const std::byte>(buffer_v.data(), size_v)));
+
+				return {};
 			}
 			default:
 			{
-				return false;
+				return std::unexpected(kernel_error::serialize__invalid_section);
 			}
 			}
-
-			std::array<rule_serialize::byte_t, rule_t::serialize_raw_bytes_size_op> raw_bytes_v{};
-
-			if (reader_v.get_bytes(std::span<rule_serialize::byte_t>(raw_bytes_v.data(), raw_size_v)) == false)
-				return false;
-
-			std::array<raw_t, rule_t::serialize_raw_bytes_size_op> raw_buf_v{};
-			std::memcpy(raw_buf_v.data(), raw_bytes_v.data(), raw_size_v);
-			std::span<raw_t> raw_span_v(raw_buf_v.data(), raw_size_v);
-			info_t int_info_v{};
-
-			if (tag_v == 0)
-			{
-				imm_t tgt_v;
-
-				if (rule_v.transform_raw_bytes_to_run(int_info_v, raw_span_v, tgt_v) == false)
-					return false;
-
-				op_save.template emplace<imm_t>(tgt_v);
-				return true;
-			}
-
-			if (tag_v == 1)
-			{
-				var_target_t tgt_v;
-
-				if (rule_v.transform_raw_bytes_to_run(int_info_v, raw_span_v, tgt_v) == false)
-					return false;
-
-				op_save.template emplace<var_target_t>(tgt_v);
-				return true;
-			}
-
-			cmd_target_t tgt_v;
-
-			if (rule_v.transform_raw_bytes_to_run(int_info_v, raw_span_v, tgt_v) == false)
-				return false;
-
-			op_save.template emplace<cmd_target_t>(tgt_v);
-			return true;
 		}
 	}
 
-	template<typename rule_t>
-	rule_serialize::result write(rule_serialize::stream_writer& writer_v, rule_t& rule_v)
+	template<typename cmd_set_t>
+	rule_serialize::result write(rule_serialize::stream_writer& writer_v, cmd_set_t& cmd_set_v)
 	{
-		auto& cmd_set_v = rule_v.get_cmd_set();
-		writer_v.put_u64(cmd_set_v.size());
+		writer_v.put_u64(static_cast<std::uint64_t>(cmd_set_v.size()));
 
-		for (auto it = cmd_set_v.begin(); it != cmd_set_v.end(); ++it)
+		for (typename cmd_set_t::iterator owner_it = cmd_set_v.begin(); owner_it != cmd_set_v.end(); ++owner_it)
 		{
-			writer_v.put_u64(static_cast<std::uint64_t>((*it).get_index()));
-			writer_v.put_u64(static_cast<std::uint64_t>((*it).get_ref()));
+			typename cmd_set_t::resource_type& cmd_mgr_v = owner_it->get_content();
+			const rule_serialize_cmd_data_def::cmd_owner_record owner_record_v(
+			    static_cast<std::uint64_t>(owner_it->get_index()),
+			    static_cast<std::uint64_t>(owner_it->get_ref()),
+			    static_cast<std::uint64_t>(cmd_mgr_v.size()));
 
-			auto& cmd_mgr_v = (*it).get_content();
-			writer_v.put_u64(cmd_mgr_v.size());
+			writer_v.put_u64(owner_record_v.get_ownership());
+			writer_v.put_u64(owner_record_v.get_ref());
+			writer_v.put_u64(owner_record_v.get_element_count());
 
-			for (auto element_it = cmd_mgr_v.begin(); element_it != cmd_mgr_v.end(); ++element_it)
+			for (typename cmd_set_t::resource_type::iterator element_it = cmd_mgr_v.begin(); element_it != cmd_mgr_v.end(); ++element_it)
 			{
-				const auto element_v = *element_it;
-				const auto content_v = element_v.get_content_span();
-				const auto ref_v = cmd_mgr_v.get_ref(element_v.get_index());
+				const cmd_data::cmd_single element_v = *element_it;
+				const std::span<cmd_data::cmd_op_single> content_v = element_v.get_content_span();
+				cmd_data::cmd_mgr_res_size<typename cmd_set_t::resource_type::size_type> ref_res_v = cmd_mgr_v.get_ref(element_v.get_index());
 
-				if (ref_v.has_value() == false)
+				if (ref_res_v.has_value() == false)
 					return std::unexpected(kernel_error::serialize__cmd_restore_failed);
 
-				writer_v.put_u64(static_cast<std::uint64_t>(element_v.get_index()));
-				writer_v.put_u64(static_cast<std::uint64_t>(element_v.get_type().get()));
-				writer_v.put_u64(static_cast<std::uint64_t>(ref_v.value()));
-				writer_v.put_u64(static_cast<std::uint64_t>(content_v.size()));
+				const rule_serialize_cmd_data_def::cmd_record element_record_v(
+				    static_cast<std::uint64_t>(element_v.get_index()),
+				    static_cast<std::uint64_t>(element_v.get_type().get()),
+				    static_cast<std::uint64_t>(ref_res_v.value()),
+				    static_cast<std::uint64_t>(content_v.size()));
 
-				for (const auto& op_v : content_v)
+				writer_v.put_u64(element_record_v.get_index());
+				writer_v.put_u64(element_record_v.get_type());
+				writer_v.put_u64(element_record_v.get_ref());
+				writer_v.put_u64(element_record_v.get_op_count());
+
+				for (const cmd_data::cmd_op_single& op_v : content_v)
 				{
-					if (detail::write_op<rule_t>(writer_v, rule_v, op_v) == false)
-						return std::unexpected(kernel_error::serialize__invalid_section);
+					rule_serialize::result written = detail::write_op(writer_v, op_v);
+
+					if (written.has_value() == false)
+						return written;
 				}
 			}
 		}
 
+		if (writer_v.good() == false)
+			return std::unexpected(kernel_error::serialize__io_error);
+
 		return {};
 	}
 
-	template<typename rule_t>
-	rule_serialize::result read(rule_serialize::stream_reader& reader_v, rule_t& rule_v)
+	template<typename cmd_set_t, typename cmd_def_set_t>
+	rule_serialize::result read(rule_serialize::stream_reader& reader_v, cmd_set_t& cmd_set_v, const cmd_def_set_t& cmd_def_set_v)
 	{
-		using cmd_def_key_t = typename rule_t::cmd_def_set_act::key_type;
-		using cmd_mgr_index_t = typename rule_t::serialize_cmd_mgr_index_t;
-		using cmd_index_t = typename rule_t::serialize_cmd_index_t;
-		using cmd_type_t = typename rule_t::serialize_cmd_type_t;
-		using cmd_op_width_t = typename rule_t::serialize_cmd_op_width_t;
+		using owner_index_type = typename cmd_set_t::resource_type::index_type;
+		using cmd_index_type = typename cmd_set_t::resource_type::index_type;
+		using cmd_type_type = cmd_data::cmd_type;
+		std::uint64_t owner_count_v = 0;
 
-		std::uint64_t cmd_manager_count_v = 0;
+		if (reader_v.get_u64(owner_count_v) == false)
+			return std::unexpected(kernel_error::serialize__truncated);
 
-		if (reader_v.get_u64(cmd_manager_count_v) == false || cmd_manager_count_v > rule_serialize::SERIALIZE_MAX_MANAGERS)
+		if (owner_count_v > rule_serialize::SERIALIZE_MAX_MANAGERS)
 			return std::unexpected(kernel_error::serialize__limit_exceeded);
 
-		auto& cmd_set_v = rule_v.get_cmd_set();
-
-		for (std::uint64_t i = 0; i < cmd_manager_count_v; i++)
+		for (std::uint64_t owner_index = 0; owner_index < owner_count_v; owner_index++)
 		{
+			rule_serialize_cmd_data_def::cmd_owner_record owner_record_v;
 			std::uint64_t ownership_v = 0;
-			std::uint64_t manager_ref_v = 0;
+			std::uint64_t owner_ref_v = 0;
 			std::uint64_t element_count_v = 0;
 
-			if (!reader_v.get_u64(ownership_v) || !reader_v.get_u64(manager_ref_v) || !reader_v.get_u64(element_count_v))
+			if (!reader_v.get_u64(ownership_v) || !reader_v.get_u64(owner_ref_v) || !reader_v.get_u64(element_count_v))
 				return std::unexpected(kernel_error::serialize__truncated);
 
-			if (element_count_v > rule_serialize::SERIALIZE_MAX_ELEMENTS || manager_ref_v == 0)
+			owner_record_v.set_ownership(ownership_v);
+			owner_record_v.set_ref(owner_ref_v);
+			owner_record_v.set_element_count(element_count_v);
+
+			if (owner_record_v.get_ref() == 0)
 				return std::unexpected(kernel_error::serialize__limit_exceeded);
 
-			if (!cmd_set_v.add(static_cast<cmd_mgr_index_t>(ownership_v), false).has_value())
+			if (owner_record_v.get_element_count() > rule_serialize::SERIALIZE_MAX_ELEMENTS)
+				return std::unexpected(kernel_error::serialize__limit_exceeded);
+
+			rc_data::rc_res_inst_ref<typename cmd_set_t::value_type> owner_res_v = cmd_set_v.add(static_cast<owner_index_type>(owner_record_v.get_ownership()), false);
+
+			if (owner_res_v.has_value() == false)
 				return std::unexpected(kernel_error::serialize__manager_restore_failed);
 
-			for (std::uint64_t ref_i = 1; ref_i < manager_ref_v; ref_i++)
-				if (!cmd_set_v.add(static_cast<cmd_mgr_index_t>(ownership_v), true).has_value())
+			for (std::uint64_t ref_index = 1; ref_index < owner_record_v.get_ref(); ref_index++)
+				if (cmd_set_v.add(static_cast<owner_index_type>(owner_record_v.get_ownership()), true).has_value() == false)
 					return std::unexpected(kernel_error::serialize__manager_restore_failed);
 
-			auto manager_res_v = cmd_set_v.get(static_cast<cmd_mgr_index_t>(ownership_v));
+			rc_data::rc_res_inst_ref<typename cmd_set_t::value_type> owner_now_res = cmd_set_v.get(static_cast<owner_index_type>(owner_record_v.get_ownership()));
 
-			if (manager_res_v.has_value() == false)
+			if (owner_now_res.has_value() == false)
 				return std::unexpected(kernel_error::serialize__manager_restore_failed);
 
-			auto& cmd_mgr_v = manager_res_v.value().get().get_content();
+			typename cmd_set_t::resource_type& cmd_mgr_v = owner_now_res.value().get().get_content();
 
-			for (std::uint64_t element_i = 0; element_i < element_count_v; element_i++)
+			for (std::uint64_t element_index = 0; element_index < owner_record_v.get_element_count(); element_index++)
 			{
+				rule_serialize_cmd_data_def::cmd_record element_record_v;
 				std::uint64_t index_v = 0;
 				std::uint64_t type_v = 0;
 				std::uint64_t ref_v = 0;
@@ -221,47 +287,43 @@ namespace rule_serialize_cmd
 				if (!reader_v.get_u64(index_v) || !reader_v.get_u64(type_v) || !reader_v.get_u64(ref_v) || !reader_v.get_u64(op_count_v))
 					return std::unexpected(kernel_error::serialize__truncated);
 
-				rule_serialize_cmd_data_def::cmd_record record_v;
-				record_v.set_index(index_v);
-				record_v.set_type(type_v);
-				record_v.set_ref(ref_v);
-				record_v.set_op_count(op_count_v);
+				element_record_v.set_index(index_v);
+				element_record_v.set_type(type_v);
+				element_record_v.set_ref(ref_v);
+				element_record_v.set_op_count(op_count_v);
 
-				if (record_v.get_op_count() > rule_serialize::SERIALIZE_MAX_OPS || record_v.get_ref() == 0)
+				if (element_record_v.get_ref() == 0)
 					return std::unexpected(kernel_error::serialize__limit_exceeded);
 
-				if (rule_v.get_cmd_def_set().find(static_cast<cmd_def_key_t>(record_v.get_type())) == rule_v.get_cmd_def_set().end())
+				if (element_record_v.get_op_count() > rule_serialize::SERIALIZE_MAX_OPS)
+					return std::unexpected(kernel_error::serialize__limit_exceeded);
+
+				if (cmd_def_set_v.find(static_cast<typename cmd_def_set_t::key_type>(element_record_v.get_type())) == cmd_def_set_v.end())
 					return std::unexpected(kernel_error::serialize__cmd_type_missing);
 
-				if (!cmd_mgr_v.add_set(
-					static_cast<cmd_index_t>(record_v.get_index()),
-					static_cast<cmd_type_t>(record_v.get_type()),
-					0,
-					static_cast<cmd_op_width_t>(record_v.get_op_count()),
-					false).has_value())
+				if (cmd_mgr_v.add_set(static_cast<cmd_index_type>(element_record_v.get_index()), static_cast<cmd_type_type>(element_record_v.get_type()), 0, static_cast<cmd_data::cmd_op_width>(element_record_v.get_op_count()), false).has_value() == false)
 					return std::unexpected(kernel_error::serialize__cmd_restore_failed);
 
-				for (std::uint64_t ref_i = 1; ref_i < record_v.get_ref(); ref_i++)
-					if (!cmd_mgr_v.add_set(
-						static_cast<cmd_index_t>(record_v.get_index()),
-						static_cast<cmd_type_t>(record_v.get_type()),
-						0,
-						static_cast<cmd_op_width_t>(record_v.get_op_count()),
-						true).has_value())
+				for (std::uint64_t ref_index = 1; ref_index < element_record_v.get_ref(); ref_index++)
+					if (cmd_mgr_v.add_set(static_cast<cmd_index_type>(element_record_v.get_index()), static_cast<cmd_type_type>(element_record_v.get_type()), 0, static_cast<cmd_data::cmd_op_width>(element_record_v.get_op_count()), true).has_value() == false)
 						return std::unexpected(kernel_error::serialize__cmd_restore_failed);
 
-				if (record_v.get_op_count() > 0)
+				if (element_record_v.get_op_count() == 0)
+					continue;
+
+				cmd_data::cmd_mgr_res_cmd<cmd_data::cmd_single> content_res_v = cmd_mgr_v.get(static_cast<cmd_index_type>(element_record_v.get_index()));
+
+				if (content_res_v.has_value() == false)
+					return std::unexpected(kernel_error::serialize__cmd_restore_failed);
+
+				std::span<cmd_data::cmd_op_single> content_span_v = content_res_v.value().get_content_span();
+
+				for (std::uint64_t op_index = 0; op_index < element_record_v.get_op_count(); op_index++)
 				{
-					auto content_res_v = cmd_mgr_v.get(static_cast<cmd_index_t>(record_v.get_index()));
+					rule_serialize::result read_res_v = detail::read_op(reader_v, content_span_v[static_cast<std::size_t>(op_index)]);
 
-					if (content_res_v.has_value() == false)
-						return std::unexpected(kernel_error::serialize__cmd_restore_failed);
-
-					auto content_span_v = content_res_v.value().get_content_span();
-
-					for (std::uint64_t op_i = 0; op_i < record_v.get_op_count(); op_i++)
-						if (detail::read_target(reader_v, rule_v, content_span_v[static_cast<std::size_t>(op_i)]) == false)
-							return std::unexpected(kernel_error::serialize__invalid_section);
+					if (read_res_v.has_value() == false)
+						return read_res_v;
 				}
 			}
 		}

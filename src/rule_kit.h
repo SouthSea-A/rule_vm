@@ -1,3 +1,2 @@
 ﻿#pragma once
-
-#include "kernel/rule/rule.h"
+#include "./kernel/rule/rule_kit.h"

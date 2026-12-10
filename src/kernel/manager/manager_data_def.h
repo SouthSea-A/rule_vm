@@ -13,8 +13,8 @@ namespace rule_manager_data_def
 {
 	using manager_data_type_base_64 = std::uint64_t;
 
-	template<typename T, std::size_t MAX, typename allocator_manager = std::allocator<T>>
-	using manager_block = std::pair<std::optional<pg::page<T, MAX / 2, allocator_manager>>, std::optional<pg::page<T, MAX / 2, allocator_manager>>>;
+	template<typename type_t, std::size_t MAX, typename allocator_manager = std::allocator<type_t>>
+	using manager_block = std::pair<std::optional<pg::page<type_t, MAX / 2, allocator_manager>>, std::optional<pg::page<type_t, MAX / 2, allocator_manager>>>;
 
 	using index_manager_block = manager_data_type_base_64;
 
@@ -25,16 +25,16 @@ namespace rule_manager_data_def
 
 	using manager_result = std::expected<void, kernel_error>;
 	using manager_result_index = std::expected<index_manager_block, kernel_error>;
-	template<typename T, std::size_t MAX, typename allocator_manager = std::allocator<T>>
-	using manager_result_ref = std::expected<std::reference_wrapper<std::optional<pg_data::element<manager_block<T, MAX, allocator_manager>, index_manager_block>>>, kernel_error>;
-	template<typename T, std::size_t MAX, typename allocator_manager = std::allocator<T>>
-	using manager_result_ref_const = std::expected<std::reference_wrapper<const std::optional<pg_data::element<manager_block<T, MAX, allocator_manager>, index_manager_block>>>, kernel_error>;
-	template<typename T>
-	using manager_result_src_const_ref = std::expected<std::reference_wrapper<const T>, kernel_error>;
-	template<typename T>
-	using manager_result_src_ref = std::expected<std::reference_wrapper<T>, kernel_error>;
-	template<typename T, std::size_t MAX, typename allocator_manager = std::allocator<T>>
-	using manager_result_const_ref = std::expected<std::reference_wrapper<const std::optional<pg_data::element<manager_block<T, MAX, allocator_manager>, index_manager_block>>>, kernel_error>;
+	template<typename type_t, std::size_t MAX, typename allocator_manager = std::allocator<type_t>>
+	using manager_result_ref = std::expected<std::reference_wrapper<std::optional<pg_data::element<manager_block<type_t, MAX, allocator_manager>, index_manager_block>>>, kernel_error>;
+	template<typename type_t, std::size_t MAX, typename allocator_manager = std::allocator<type_t>>
+	using manager_result_ref_const = std::expected<std::reference_wrapper<const std::optional<pg_data::element<manager_block<type_t, MAX, allocator_manager>, index_manager_block>>>, kernel_error>;
+	template<typename type_t>
+	using manager_result_src_const_ref = std::expected<std::reference_wrapper<const type_t>, kernel_error>;
+	template<typename type_t>
+	using manager_result_src_ref = std::expected<std::reference_wrapper<type_t>, kernel_error>;
+	template<typename type_t, std::size_t MAX, typename allocator_manager = std::allocator<type_t>>
+	using manager_result_const_ref = std::expected<std::reference_wrapper<const std::optional<pg_data::element<manager_block<type_t, MAX, allocator_manager>, index_manager_block>>>, kernel_error>;
 
 	constexpr std::size_t BLOCK_SIZE_DEFAULT = 2048;
 }
